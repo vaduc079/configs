@@ -1,0 +1,377 @@
+import { CustomEditor, copyToClipboard, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  decodeKittyPrintable,
+  getNativeClipboard,
+  matchesKey,
+  truncateToWidth,
+  visibleWidth,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
+} from "@earendil-works/pi-tui";
+import { History, deleteRange, expandPastes, put, rangeText, yankCursor, type Saved, type Snapshot } from "./edits.ts";
+import { charEnd, clampNormal, currentLineRange, motionRange, move, type Motion, type Pos, type Range, type Segment } from "./motions.ts";
+
+type Operator = "d" | "c" | "y";
+
+/** pi's private editor state. It has no public cursor setter, so NORMAL mode writes this directly. */
+interface EditorState {
+  lines: string[];
+  cursorLine: number;
+  cursorCol: number;
+}
+
+const MOTIONS = new Set<string>(["h", "j", "k", "l", "w", "b", "e", "0", "$", "G"]);
+const OPERATORS = new Set<string>(["d", "c", "y"]);
+
+function isMotion(key: string): key is Motion {
+  return MOTIONS.has(key);
+}
+
+function isOperator(key: string): key is Operator {
+  return OPERATORS.has(key);
+}
+
+function printableKey(data: string): string | undefined {
+  const code = data.codePointAt(0) ?? 0;
+  const isPlainChar = code >= 32 && code !== 0x7f && String.fromCodePoint(code) === data;
+  return decodeKittyPrintable(data) ?? (isPlainChar ? data : undefined);
+}
+
+/** pi's private `moveCursor(deltaLine, deltaCol)`: moves by wrapped display row and keeps its own sticky column. */
+type MoveCursor = (deltaLine: number, deltaCol: number) => void;
+
+function readMoveCursor(editor: object): MoveCursor | undefined {
+  const moveCursor: unknown = Reflect.get(editor, "moveCursor");
+  return typeof moveCursor === "function" ? (moveCursor as MoveCursor).bind(editor) : undefined;
+}
+
+function readSegment(editor: object): Segment | undefined {
+  const segment: unknown = Reflect.get(editor, "segment");
+  if (typeof segment !== "function") return undefined;
+  return (text) => (segment as (text: string, mode: string) => Iterable<Intl.SegmentData>).call(editor, text, "grapheme");
+}
+
+/** pi's private `pastes` map (paste id → content). pi replaces the map on undo, so read it each time. */
+function readPastes(editor: object): ReadonlyMap<number, string> | undefined {
+  const pastes: unknown = Reflect.get(editor, "pastes");
+  return pastes instanceof Map ? (pastes as ReadonlyMap<number, string>) : undefined;
+}
+
+function readEditorState(editor: object): EditorState | undefined {
+  const state: unknown = Reflect.get(editor, "state");
+  if (typeof state !== "object" || state === null) return undefined;
+  const { lines, cursorLine, cursorCol } = state as Partial<EditorState>;
+  const looksRight = Array.isArray(lines) && typeof cursorLine === "number" && typeof cursorCol === "number";
+  return looksRight ? (state as EditorState) : undefined;
+}
+
+const EMPTY: Saved = { lines: [""], cursor: { line: 0, col: 0 }, pastes: new Map(), pasteCounter: 0 };
+
+// The system clipboard is the register. When it is unavailable, holds no text, or fails to read, `p` puts the last
+// text this editor yanked or deleted.
+async function readClipboard(fallback: string): Promise<string> {
+  try {
+    return (await getNativeClipboard()?.getText()) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+// oxlint-disable-next-line local/no-extends -- pi keeps app keybindings (submit, interrupt, Ctrl+G) only for a CustomEditor subclass passed to setEditorComponent.
+class VimEditor extends CustomEditor {
+  private readonly units = readSegment(this);
+  readonly supported =
+    readEditorState(this) !== undefined &&
+    readMoveCursor(this) !== undefined &&
+    this.units !== undefined &&
+    readPastes(this) !== undefined &&
+    typeof Reflect.get(this, "pasteCounter") === "number";
+  private mode: "insert" | "normal" = "insert";
+  private operator: Operator | undefined;
+  private gPending = false;
+  private undoHistory = new History();
+  private insertStart: Saved = EMPTY;
+  private lastPut = "";
+  /** Chain of `y`/`d`/`c` clipboard writes, in order. Settles once the latest is done, so a later `p` reads it. */
+  private clipboardWrite: Promise<unknown> = Promise.resolve();
+  /** Input that arrives while `p` waits for the clipboard, replayed in order once the put lands. */
+  private queued: string[] | undefined;
+  /** pi's raw cursor after the last `j`/`k` (`raw`) and the NORMAL cursor it was clamped to (`clamped`). */
+  private vertical: { raw: Pos; clamped: Pos } | undefined;
+
+  override handleInput(data: string): void {
+    if (!this.supported) {
+      super.handleInput(data);
+      return;
+    }
+    if (this.queued) {
+      this.queued.push(data);
+      return;
+    }
+    if (this.mode === "insert") {
+      this.handleInsert(data);
+      return;
+    }
+    this.handleNormal(data);
+  }
+
+  private handleInsert(data: string): void {
+    // With the autocomplete menu open, Esc only closes the menu, as in pi's stock editor; the next Esc leaves INSERT.
+    if (!matchesKey(data, "escape") || this.isShowingAutocomplete()) {
+      this.passToEditor(data);
+      return;
+    }
+    const current = this.saved();
+    this.undoHistory.record(this.insertStart, current);
+    this.mode = "normal";
+    this.setCursor(clampNormal(current.lines, { line: current.cursor.line, col: current.cursor.col - 1 }, this.units));
+  }
+
+  private handleNormal(data: string): void {
+    const { operator, gPending } = this;
+    this.operator = undefined;
+    this.gPending = false;
+    if (matchesKey(data, "escape")) {
+      const hasPending = operator !== undefined || gPending;
+      if (!hasPending) super.handleInput(data);
+      return;
+    }
+    if (matchesKey(data, "ctrl+r")) {
+      this.restore(this.undoHistory.redo(this.saved()));
+      return;
+    }
+    const key = printableKey(data);
+    if (key === undefined) {
+      this.passToEditor(data);
+      return;
+    }
+    this.normalKey(key, operator, gPending);
+  }
+
+  private normalKey(key: string, operator: Operator | undefined, gPending: boolean): void {
+    let motion: Motion | undefined;
+    if (gPending) {
+      if (key !== "g") return;
+      motion = "gg";
+    } else if (key === "g") {
+      this.operator = operator;
+      this.gPending = true;
+      return;
+    } else if (isMotion(key)) {
+      motion = key;
+    }
+    const current = this.snapshot();
+    const { lines, cursor } = current;
+    if (operator) {
+      const range = key === operator ? currentLineRange(cursor) : motion && motionRange(lines, cursor, motion, operator, this.units);
+      if (range) this.operate(operator, range, current);
+      return;
+    }
+    if (motion === "j" || motion === "k") {
+      this.moveVertically(lines, cursor, motion === "j" ? 1 : -1);
+      return;
+    }
+    if (motion) {
+      this.setCursor(move(lines, cursor, motion, this.units));
+      return;
+    }
+    if (isOperator(key)) {
+      this.operator = key;
+      return;
+    }
+    this.command(key, current);
+  }
+
+  // pi may leave its cursor past a row's last character (and keeps its sticky column from there), while NORMAL sits
+  // on a character. pi moves from its own raw cursor, NORMAL commands see the clamped one.
+  private moveVertically(lines: string[], cursor: Pos, delta: number): void {
+    const state = this.editorState();
+    const { vertical } = this;
+    if (vertical && vertical.clamped.line === cursor.line && vertical.clamped.col === cursor.col) {
+      state.cursorLine = vertical.raw.line;
+      state.cursorCol = vertical.raw.col;
+    }
+    // Unlike pi's arrow keys, moveCursor never recalls prompt history at the first or last row.
+    readMoveCursor(this)?.(delta, 0);
+    const raw = this.getCursor();
+    const clamped = clampNormal(lines, raw, this.units);
+    state.cursorLine = clamped.line;
+    state.cursorCol = clamped.col;
+    this.vertical = { raw, clamped };
+    this.tui.requestRender();
+  }
+
+  private command(key: string, current: Snapshot): void {
+    const { lines, cursor } = current;
+    const text = lines[cursor.line] ?? "";
+    switch (key) {
+      case "i":
+        this.startInsert(this.saved(current), cursor);
+        return;
+      case "a":
+        this.startInsert(this.saved(current), { line: cursor.line, col: charEnd(lines, cursor, this.units) });
+        return;
+      case "I": {
+        const firstChar = text.search(/\S/u);
+        this.startInsert(this.saved(current), { line: cursor.line, col: firstChar === -1 ? text.length : firstChar });
+        return;
+      }
+      case "A":
+        this.startInsert(this.saved(current), { line: cursor.line, col: text.length });
+        return;
+      case "o":
+      case "O": {
+        const at = key === "o" ? cursor.line + 1 : cursor.line;
+        const before = this.saved(current);
+        this.write({ lines: lines.toSpliced(at, 0, ""), cursor: { line: at, col: 0 } });
+        this.startInsert(before);
+        return;
+      }
+      case "p":
+      case "P":
+        this.putClipboard(key === "P");
+        return;
+      case "u":
+        this.restore(this.undoHistory.undo(this.saved(current)));
+    }
+  }
+
+  private operate(operator: Operator, range: Range, before: Snapshot): void {
+    const text = rangeText(before.lines, range);
+    if (text !== "") this.copy(text);
+    if (operator === "y") {
+      this.setCursor(yankCursor(before.lines, before.cursor, range, this.units));
+      return;
+    }
+    const after = deleteRange(before.lines, range, operator === "c", this.units);
+    const saved = this.saved(before);
+    if (operator === "d") {
+      this.change(saved, after);
+      return;
+    }
+    this.write(after);
+    this.startInsert(saved);
+  }
+
+  private putClipboard(before: boolean): void {
+    this.queued = [];
+    void this.clipboardWrite
+      .then(() => readClipboard(this.lastPut))
+      .then((text) => {
+        const current = this.saved();
+        this.change(current, put(current.lines, current.cursor, text, before, this.units));
+      })
+      .finally(() => {
+        const queued = this.queued ?? [];
+        this.queued = undefined;
+        for (const data of queued) this.handleInput(data);
+      });
+  }
+
+  private copy(text: string): void {
+    const full = expandPastes(text, readPastes(this) as ReadonlyMap<number, string>);
+    this.lastPut = full;
+    // The fallback register above already holds the text, so a failed system copy loses nothing `p` needs.
+    this.clipboardWrite = this.clipboardWrite.then(() => copyToClipboard(full)).catch(() => undefined);
+  }
+
+  /** Enter INSERT. `before` is the buffer before the command that entered it, so `c`/`o` + typing undo as one. */
+  private startInsert(before: Saved, cursor?: Pos): void {
+    this.insertStart = before;
+    this.mode = "insert";
+    if (cursor) this.setCursor(cursor);
+  }
+
+  private change(before: Saved, after: Snapshot): void {
+    if (this.undoHistory.record(before, { ...before, ...after })) this.write(after);
+  }
+
+  private restore(saved: Saved | undefined): void {
+    if (!saved) return;
+    Reflect.set(this, "pastes", new Map(saved.pastes));
+    Reflect.set(this, "pasteCounter", saved.pasteCounter);
+    this.write({ lines: saved.lines, cursor: clampNormal(saved.lines, saved.cursor, this.units) });
+  }
+
+  private passToEditor(data: string): void {
+    const hadText = this.getText() !== "";
+    this.vertical = undefined;
+    super.handleInput(data);
+    const submitted = hadText && this.getText() === "" && matchesKey(data, "enter");
+    if (!submitted) return;
+    this.undoHistory.clear();
+    this.startInsert(EMPTY);
+  }
+
+  private snapshot(): Snapshot {
+    return { lines: this.getLines(), cursor: this.getCursor() };
+  }
+
+  private saved(current = this.snapshot()): Saved {
+    const pastes = new Map(readPastes(this));
+    const pasteCounter = Reflect.get(this, "pasteCounter") as number;
+    return { ...current, pastes, pasteCounter };
+  }
+
+  private editorState(): EditorState {
+    // `supported` checked the shape at construction; pi replaces the object on submit but keeps its fields.
+    return readEditorState(this) as EditorState;
+  }
+
+  private write({ lines, cursor }: Snapshot): void {
+    const state = this.editorState();
+    state.lines = [...lines];
+    this.setCursor(cursor);
+    this.onChange?.(this.getText());
+  }
+
+  private setCursor(cursor: Pos): void {
+    const state = this.editorState();
+    state.cursorLine = cursor.line;
+    state.cursorCol = cursor.col;
+    this.vertical = undefined;
+    // A jump resets the column `j`/`k` aim for, as in vim.
+    Reflect.set(this, "preferredVisualCol", null);
+    this.tui.requestRender();
+  }
+
+  override handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    const result = super.handleMouse(event);
+    // A click moves pi's cursor, even onto the clamped one we saved, so `j`/`k` must not resume the old raw cursor.
+    if (result?.handled) this.vertical = undefined;
+    return result;
+  }
+
+  override render(width: number): string[] {
+    if (this.supported && this.mode === "normal") {
+      // pi or the app may change the text behind our back (history, Ctrl+C); keep the cursor on a character.
+      const { lines, cursor } = this.snapshot();
+      const clamped = clampNormal(lines, cursor, this.units);
+      const state = this.editorState();
+      state.cursorLine = clamped.line;
+      state.cursorCol = clamped.col;
+    }
+    return super.render(width);
+  }
+
+  protected override renderBottomBorder(width: number, hiddenLineCount: number): string {
+    const border = super.renderBottomBorder(width, hiddenLineCount);
+    const label = this.mode === "normal" ? " NORMAL " : " INSERT ";
+    if (!this.supported || visibleWidth(border) < label.length) return border;
+    return truncateToWidth(border, width - label.length, "") + label;
+  }
+}
+
+export default function (pi: ExtensionAPI) {
+  let warned = false;
+  pi.on("session_start", (_event, ctx) => {
+    ctx.ui.setEditorComponent((tui, theme, keybindings) => {
+      const editor = new VimEditor(tui, theme, keybindings);
+      if (!editor.supported && !warned) {
+        warned = true;
+        ctx.ui.notify("vim-input: pi's editor internals changed; using the stock editor", "warning");
+      }
+      return editor;
+    });
+  });
+}
