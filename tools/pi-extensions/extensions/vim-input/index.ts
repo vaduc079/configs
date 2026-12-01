@@ -10,8 +10,12 @@ import {
 } from "@earendil-works/pi-tui";
 import { History, deleteRange, expandPastes, put, rangeText, yankCursor, type Saved, type Snapshot } from "./edits.ts";
 import { charEnd, clampNormal, currentLineRange, motionRange, move, type Motion, type Pos, type Range, type Segment } from "./motions.ts";
+import { highlightRows, visualRange, type LayoutRow, type RowSpan, type Selection } from "./visual.ts";
 
 type Operator = "d" | "c" | "y";
+type Mode = "insert" | "normal" | "visual" | "vline";
+
+const LABELS: Record<Mode, string> = { insert: " INSERT ", normal: " NORMAL ", visual: " VISUAL ", vline: " V-LINE " };
 
 /** pi's private editor state. It has no public cursor setter, so NORMAL mode writes this directly. */
 interface EditorState {
@@ -39,10 +43,14 @@ function printableKey(data: string): string | undefined {
 
 /** pi's private `moveCursor(deltaLine, deltaCol)`: moves by wrapped display row and keeps its own sticky column. */
 type MoveCursor = (deltaLine: number, deltaCol: number) => void;
+/** pi's private `layoutText(width)`: the wrapped rows `render` draws, before it splices in the cursor. */
+type LayoutText = (width: number) => LayoutRow[];
+/** pi's private `buildVisualLineMap(width)`: which logical line and columns each `layoutText` row shows. */
+type BuildVisualLineMap = (width: number) => RowSpan[];
 
-function readMoveCursor(editor: object): MoveCursor | undefined {
-  const moveCursor: unknown = Reflect.get(editor, "moveCursor");
-  return typeof moveCursor === "function" ? (moveCursor as MoveCursor).bind(editor) : undefined;
+function readMethod<T>(editor: object, name: string): T | undefined {
+  const method: unknown = Reflect.get(editor, name);
+  return typeof method === "function" ? (method.bind(editor) as T) : undefined;
 }
 
 function readSegment(editor: object): Segment | undefined {
@@ -80,13 +88,10 @@ async function readClipboard(fallback: string): Promise<string> {
 // oxlint-disable-next-line local/no-extends -- pi keeps app keybindings (submit, interrupt, Ctrl+G) only for a CustomEditor subclass passed to setEditorComponent.
 class VimEditor extends CustomEditor {
   private readonly units = readSegment(this);
-  readonly supported =
-    readEditorState(this) !== undefined &&
-    readMoveCursor(this) !== undefined &&
-    this.units !== undefined &&
-    readPastes(this) !== undefined &&
-    typeof Reflect.get(this, "pasteCounter") === "number";
-  private mode: "insert" | "normal" = "insert";
+  private readonly piMoveCursor = readMethod<MoveCursor>(this, "moveCursor");
+  readonly supported: boolean;
+  private mode: Mode = "insert";
+  private anchor: Pos = { line: 0, col: 0 };
   private operator: Operator | undefined;
   private gPending = false;
   private undoHistory = new History();
@@ -98,6 +103,29 @@ class VimEditor extends CustomEditor {
   private queued: string[] | undefined;
   /** pi's raw cursor after the last `j`/`k` (`raw`) and the NORMAL cursor it was clamped to (`clamped`). */
   private vertical: { raw: Pos; clamped: Pos } | undefined;
+  private readonly isFollowUp: (data: string) => boolean;
+
+  constructor(selectionStyle: (text: string) => string, ...args: ConstructorParameters<typeof CustomEditor>) {
+    super(...args);
+    const keybindings = args[2];
+    this.isFollowUp = (data) => keybindings.matches(data, "app.message.followUp");
+    const baseLayout = readMethod<LayoutText>(this, "layoutText");
+    const visualLineMap = readMethod<BuildVisualLineMap>(this, "buildVisualLineMap");
+    const hasLayout = baseLayout !== undefined && visualLineMap !== undefined;
+    this.supported =
+      hasLayout &&
+      readEditorState(this) !== undefined &&
+      this.piMoveCursor !== undefined &&
+      this.units !== undefined &&
+      readPastes(this) !== undefined &&
+      typeof Reflect.get(this, "pasteCounter") === "number";
+    if (!hasLayout || !this.supported) return;
+    Reflect.set(this, "layoutText", (width: number) => {
+      const rows = baseLayout(width);
+      if (!this.isVisual()) return rows;
+      return highlightRows(rows, visualLineMap(width), this.getLines(), this.selection(), selectionStyle, this.units);
+    });
+  }
 
   override handleInput(data: string): void {
     if (!this.supported) {
@@ -112,7 +140,11 @@ class VimEditor extends CustomEditor {
       this.handleInsert(data);
       return;
     }
-    this.handleNormal(data);
+    if (this.mode === "normal") {
+      this.handleNormal(data);
+      return;
+    }
+    this.handleVisual(data);
   }
 
   private handleInsert(data: string): void {
@@ -149,6 +181,13 @@ class VimEditor extends CustomEditor {
   }
 
   private normalKey(key: string, operator: Operator | undefined, gPending: boolean): void {
+    // `v`/`V` cancel a pending operator or `g`, as in vim.
+    if (key === "v" || key === "V") {
+      this.anchor = this.getCursor();
+      this.mode = key === "v" ? "visual" : "vline";
+      this.tui.requestRender();
+      return;
+    }
     let motion: Motion | undefined;
     if (gPending) {
       if (key !== "g") return;
@@ -182,6 +221,72 @@ class VimEditor extends CustomEditor {
     this.command(key, current);
   }
 
+  private handleVisual(data: string): void {
+    const { gPending } = this;
+    this.gPending = false;
+    if (matchesKey(data, "escape")) {
+      this.leaveVisual();
+      return;
+    }
+    const key = printableKey(data);
+    if (key === undefined) {
+      // Submit already returned to INSERT; any other change to the text (Ctrl+C, history) ends the selection.
+      const before = this.getText();
+      this.passToEditor(data);
+      if (this.isVisual() && this.getText() !== before) this.leaveVisual();
+      return;
+    }
+    this.visualKey(key, gPending);
+  }
+
+  private visualKey(key: string, gPending: boolean): void {
+    if (key === "v" || key === "V") {
+      const mode = key === "v" ? "visual" : "vline";
+      this.mode = this.mode === mode ? "normal" : mode;
+      this.tui.requestRender();
+      return;
+    }
+    if (gPending || key === "g") {
+      this.gPending = !gPending;
+      if (gPending && key === "g") this.setCursor(move(this.getLines(), this.getCursor(), "gg", this.units));
+      return;
+    }
+    const { lines, cursor } = this.snapshot();
+    if (key === "j" || key === "k") {
+      this.moveVertically(lines, cursor, key === "j" ? 1 : -1);
+      return;
+    }
+    if (isMotion(key)) {
+      this.setCursor(move(lines, cursor, key, this.units));
+      return;
+    }
+    if (!isOperator(key)) return;
+    const range = visualRange(lines, this.selection(), this.units);
+    this.mode = "normal";
+    this.operate(key, range, { lines, cursor: range.start });
+  }
+
+  private selection(): Selection {
+    return { anchor: this.anchor, cursor: this.getCursor(), linewise: this.mode === "vline" };
+  }
+
+  private leaveVisual(): void {
+    this.mode = "normal";
+    this.gPending = false;
+    this.tui.requestRender();
+  }
+
+  // pi calls these after the key handler returns: Ctrl+G's external editor and the Ctrl+V paste are asynchronous.
+  override setText(text: string): void {
+    super.setText(text);
+    if (this.isVisual()) this.leaveVisual();
+  }
+
+  override insertTextAtCursor(text: string): void {
+    super.insertTextAtCursor(text);
+    if (this.isVisual()) this.leaveVisual();
+  }
+
   // pi may leave its cursor past a row's last character (and keeps its sticky column from there), while NORMAL sits
   // on a character. pi moves from its own raw cursor, NORMAL commands see the clamped one.
   private moveVertically(lines: string[], cursor: Pos, delta: number): void {
@@ -192,7 +297,7 @@ class VimEditor extends CustomEditor {
       state.cursorCol = vertical.raw.col;
     }
     // Unlike pi's arrow keys, moveCursor never recalls prompt history at the first or last row.
-    readMoveCursor(this)?.(delta, 0);
+    this.piMoveCursor?.(delta, 0);
     const raw = this.getCursor();
     const clamped = clampNormal(lines, raw, this.units);
     state.cursorLine = clamped.line;
@@ -297,7 +402,7 @@ class VimEditor extends CustomEditor {
     const hadText = this.getText() !== "";
     this.vertical = undefined;
     super.handleInput(data);
-    const submitted = hadText && this.getText() === "" && matchesKey(data, "enter");
+    const submitted = hadText && this.getText() === "" && (matchesKey(data, "enter") || this.isFollowUp(data));
     if (!submitted) return;
     this.undoHistory.clear();
     this.startInsert(EMPTY);
@@ -338,12 +443,19 @@ class VimEditor extends CustomEditor {
   override handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     const result = super.handleMouse(event);
     // A click moves pi's cursor, even onto the clamped one we saved, so `j`/`k` must not resume the old raw cursor.
-    if (result?.handled) this.vertical = undefined;
+    if (result?.handled) {
+      this.vertical = undefined;
+      if (this.isVisual()) this.leaveVisual();
+    }
     return result;
   }
 
+  private isVisual(): boolean {
+    return this.mode === "visual" || this.mode === "vline";
+  }
+
   override render(width: number): string[] {
-    if (this.supported && this.mode === "normal") {
+    if (this.supported && this.mode !== "insert") {
       // pi or the app may change the text behind our back (history, Ctrl+C); keep the cursor on a character.
       const { lines, cursor } = this.snapshot();
       const clamped = clampNormal(lines, cursor, this.units);
@@ -356,7 +468,7 @@ class VimEditor extends CustomEditor {
 
   protected override renderBottomBorder(width: number, hiddenLineCount: number): string {
     const border = super.renderBottomBorder(width, hiddenLineCount);
-    const label = this.mode === "normal" ? " NORMAL " : " INSERT ";
+    const label = LABELS[this.mode];
     if (!this.supported || visibleWidth(border) < label.length) return border;
     return truncateToWidth(border, width - label.length, "") + label;
   }
@@ -366,7 +478,8 @@ export default function (pi: ExtensionAPI) {
   let warned = false;
   pi.on("session_start", (_event, ctx) => {
     ctx.ui.setEditorComponent((tui, theme, keybindings) => {
-      const editor = new VimEditor(tui, theme, keybindings);
+      const selectionStyle = (text: string) => ctx.ui.theme.bg("selectedBg", text);
+      const editor = new VimEditor(selectionStyle, tui, theme, keybindings);
       if (!editor.supported && !warned) {
         warned = true;
         ctx.ui.notify("vim-input: pi's editor internals changed; using the stock editor", "warning");
