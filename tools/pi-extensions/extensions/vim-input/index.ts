@@ -3,19 +3,16 @@ import {
   decodeKittyPrintable,
   getNativeClipboard,
   matchesKey,
-  truncateToWidth,
-  visibleWidth,
+  type Terminal,
   type TuiMouseEvent,
   type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
+import { DEFAULT_SHAPE, topBorder, wantedShape, type Mode } from "./indicator.ts";
 import { History, deleteRange, expandPastes, put, rangeText, yankCursor, type Saved, type Snapshot } from "./edits.ts";
 import { charEnd, clampNormal, currentLineRange, motionRange, move, type Motion, type Pos, type Range, type Segment } from "./motions.ts";
 import { highlightRows, visualRange, type LayoutRow, type RowSpan, type Selection } from "./visual.ts";
 
 type Operator = "d" | "c" | "y";
-type Mode = "insert" | "normal" | "visual" | "vline";
-
-const LABELS: Record<Mode, string> = { insert: " INSERT ", normal: " NORMAL ", visual: " VISUAL ", vline: " V-LINE " };
 
 /** pi's private editor state. It has no public cursor setter, so NORMAL mode writes this directly. */
 interface EditorState {
@@ -104,22 +101,60 @@ class VimEditor extends CustomEditor {
   /** pi's raw cursor after the last `j`/`k` (`raw`) and the NORMAL cursor it was clamped to (`clamped`). */
   private vertical: { raw: Pos; clamped: Pos } | undefined;
   private readonly isFollowUp: (data: string) => boolean;
+  private hasFocus = false;
+  private ownedShape: string | undefined;
+  /** Set while pi has given the terminal away (Ctrl+Z, Ctrl+G, quit), so renders then do not shape the cursor. */
+  private terminalStopped = false;
+  private retired = false;
+  private restoreTerminal: (() => void) | undefined;
 
   constructor(selectionStyle: (text: string) => string, ...args: ConstructorParameters<typeof CustomEditor>) {
     super(...args);
     const keybindings = args[2];
     this.isFollowUp = (data) => keybindings.matches(data, "app.message.followUp");
+    // pi declares `focused` as a plain field, so a subclass accessor would be shadowed. It flips while a selector or
+    // dialog has focus, and the editor may not render then, so focus loss hands the cursor back here. pi sets false
+    // then true on an editor that keeps focus, so check once pi's focus update is done.
+    Object.defineProperty(this, "focused", {
+      get: () => this.hasFocus,
+      set: (focused: boolean) => {
+        this.hasFocus = focused;
+        if (!focused) queueMicrotask(() => this.hasFocus || this.releaseCursor());
+      },
+    });
     const baseLayout = readMethod<LayoutText>(this, "layoutText");
     const visualLineMap = readMethod<BuildVisualLineMap>(this, "buildVisualLineMap");
-    const hasLayout = baseLayout !== undefined && visualLineMap !== undefined;
-    this.supported =
-      hasLayout &&
+    const { terminal } = this.tui;
+    const { start, stop } = terminal as Partial<Terminal>;
+    const supported =
+      baseLayout !== undefined &&
+      visualLineMap !== undefined &&
       readEditorState(this) !== undefined &&
       this.piMoveCursor !== undefined &&
       this.units !== undefined &&
       readPastes(this) !== undefined &&
-      typeof Reflect.get(this, "pasteCounter") === "number";
-    if (!hasLayout || !this.supported) return;
+      typeof Reflect.get(this, "pasteCounter") === "number" &&
+      typeof start === "function" &&
+      typeof stop === "function";
+    this.supported = supported;
+    if (!supported) return;
+    // pi stops the terminal for Ctrl+Z, Ctrl+G and quit, and the shell or external editor may set its own shape.
+    // The terminal outlives pi's renderer switches, so watch it rather than the renderer.
+    const ownStart: Terminal["start"] = (...args) => {
+      this.terminalStopped = false;
+      start.call(terminal, ...args);
+    };
+    const ownStop: Terminal["stop"] = () => {
+      this.releaseCursor();
+      this.terminalStopped = true;
+      stop.call(terminal);
+    };
+    terminal.start = ownStart;
+    terminal.stop = ownStop;
+    this.restoreTerminal = () => {
+      if (terminal.start === ownStart) terminal.start = start;
+      if (terminal.stop === ownStop) terminal.stop = stop;
+    };
     Reflect.set(this, "layoutText", (width: number) => {
       const rows = baseLayout(width);
       if (!this.isVisual()) return rows;
@@ -463,23 +498,54 @@ class VimEditor extends CustomEditor {
       state.cursorLine = clamped.line;
       state.cursorCol = clamped.col;
     }
+    this.syncCursorShape();
     return super.render(width);
   }
 
-  protected override renderBottomBorder(width: number, hiddenLineCount: number): string {
-    const border = super.renderBottomBorder(width, hiddenLineCount);
-    const label = LABELS[this.mode];
-    if (!this.supported || visibleWidth(border) < label.length) return border;
-    return truncateToWidth(border, width - label.length, "") + label;
+  protected override renderTopBorder(width: number, hiddenLineCount: number): string {
+    const border = this.supported ? topBorder(width, hiddenLineCount, this.mode) : undefined;
+    return border === undefined ? super.renderTopBorder(width, hiddenLineCount) : this.borderColor(border);
+  }
+
+  private syncCursorShape(): void {
+    if (!this.supported || this.retired || this.terminalStopped) return;
+    const wanted = wantedShape(this.mode, this.hasFocus, this.tui.getShowHardwareCursor());
+    if (wanted === DEFAULT_SHAPE) {
+      this.releaseCursor();
+      return;
+    }
+    if (wanted === this.ownedShape) return;
+    this.tui.terminal.write(wanted);
+    this.ownedShape = wanted;
+  }
+
+  private releaseCursor(): void {
+    if (this.ownedShape === undefined) return;
+    this.tui.terminal.write(DEFAULT_SHAPE);
+    this.ownedShape = undefined;
+  }
+
+  // pi may still focus and render this editor after shutdown (signal quit's transcript), so it never shapes again.
+  retire(): void {
+    this.releaseCursor();
+    this.retired = true;
+    this.restoreTerminal?.();
   }
 }
 
 export default function (pi: ExtensionAPI) {
   let warned = false;
+  let current: VimEditor | undefined;
+  pi.on("session_shutdown", () => {
+    current?.retire();
+  });
   pi.on("session_start", (_event, ctx) => {
     ctx.ui.setEditorComponent((tui, theme, keybindings) => {
+      // Another extension may build its editor from this factory, so retire the previous one before wrapping again.
+      current?.retire();
       const selectionStyle = (text: string) => ctx.ui.theme.bg("selectedBg", text);
       const editor = new VimEditor(selectionStyle, tui, theme, keybindings);
+      current = editor;
       if (!editor.supported && !warned) {
         warned = true;
         ctx.ui.notify("vim-input: pi's editor internals changed; using the stock editor", "warning");
