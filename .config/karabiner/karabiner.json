@@ -5,15 +5,15 @@
             "complex_modifications": {
                 "rules": [
                     {
-                        "conditions": [
-                            {
-                                "identifiers": [{ "is_built_in_keyboard": true }],
-                                "type": "device_if"
-                            }
-                        ],
                         "description": "Change caps_lock to escape if pressed alone, hypr if pressed with other keys",
                         "manipulators": [
                             {
+                                "conditions": [
+                                    {
+                                        "identifiers": [{ "is_built_in_keyboard": true }],
+                                        "type": "device_if"
+                                    }
+                                ],
                                 "from": {
                                     "key_code": "caps_lock",
                                     "modifiers": { "optional": ["any"] }
