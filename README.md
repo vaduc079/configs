@@ -29,6 +29,14 @@ cd "$HOME/configs"
 
 Use `./setup.sh --debug` to dry-run the Stow step with `stow -nv .` before applying changes.
 
+## Cornix keymap
+
+Vial keymap: [`misc/cornix.vil`](misc/cornix.vil). Load it in Vial with File → Load saved layout.
+
+![Cornix keymap](misc/cornix-keymap.svg)
+
+Regenerate the image after changing the keymap: `python3 misc/cornix_keymap_svg.py` (needs `uv`).
+
 ## Update
 
 After pulling changes:
