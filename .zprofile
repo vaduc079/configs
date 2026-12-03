@@ -31,6 +31,7 @@ typeset -U path PATH
 [ -d "$HOME/.local/bin" ] && path=($path $HOME/.local/bin)
 [ -d "/opt/homebrew/opt/libpq/bin" ] && path=($path /opt/homebrew/opt/libpq/bin)
 [ -d "$HOME/.opencode/bin" ] && path=($path $HOME/.opencode/bin)
+[ -d "$HOME/.hunk/bin" ] && path=($path $HOME/.hunk/bin)
 export PATH
 
 # static `brew shellenv` output, replace eval "$(brew shellenv)"; re-check after a major brew upgrade
