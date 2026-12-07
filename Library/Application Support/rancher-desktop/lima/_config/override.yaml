@@ -1,0 +1,10 @@
+# Keep ports forwarded from the Rancher Desktop VM on localhost only.
+# Rancher's default rule in lima/0/lima.yaml binds them to 0.0.0.0 (all interfaces).
+# override.yaml rules come first, and the first matching rule wins.
+# See: https://github.com/lima-vm/lima/blob/v1.0.5/templates/default.yaml
+portForwards:
+  - guestIP: 0.0.0.0
+    guestIPMustBeZero: true
+    guestPortRange: [1, 65535]
+    hostIP: 127.0.0.1
+    proto: any
