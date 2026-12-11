@@ -2,7 +2,6 @@
 
 require("vim_navigation")
 require("floating")
-require("permission_dashboard")
 require("resume")
 local dir_picker = require("dir_picker")
 

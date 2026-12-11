@@ -17,8 +17,6 @@ pi_modules
 .claude/commands/*
 .agents/skills/*
 .codex-personal/commands/*
-tools/permission-evaluator/policy.md
-tools/permission-evaluator/rules.json
 
 .worktrees/
 /.config/yazi/flavors/
