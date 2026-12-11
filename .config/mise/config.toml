@@ -5,7 +5,7 @@ minimum_release_age_excludes = ["npm:ai-devkit"]
 
 [tools]
 go = "latest"
-node = "26.13.1"
+node = "26.15.0"
 "npm:@devcontainers/cli" = "0.91.0"
 "npm:@tobilu/qmd" = "2.8.3"
 "npm:ai-devkit" = "0.78.0"
