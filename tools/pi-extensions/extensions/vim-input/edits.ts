@@ -34,6 +34,13 @@ export function deleteRange(lines: string[], range: Range, keepLine: boolean, se
   return { lines: next, cursor: keepLine ? start : clampNormal(next, start, segment) };
 }
 
+export function replaceChar(lines: string[], cursor: Pos, char: string, segment?: Segment): Snapshot {
+  const text = lines[cursor.line] ?? "";
+  if (text === "") return { lines, cursor };
+  const replaced = text.slice(0, cursor.col) + char + text.slice(charEnd(lines, cursor, segment));
+  return { lines: lines.with(cursor.line, replaced), cursor };
+}
+
 export function yankCursor(lines: string[], cursor: Pos, range: Range, segment?: Segment): Pos {
   if (!range.linewise) return range.start;
   return range.start.line === cursor.line ? cursor : firstNonBlank(lines, range.start.line, segment);

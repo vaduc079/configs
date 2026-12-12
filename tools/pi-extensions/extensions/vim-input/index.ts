@@ -8,11 +8,30 @@ import {
   type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { DEFAULT_SHAPE, topBorder, wantedShape, type Mode } from "./indicator.ts";
-import { History, deleteRange, expandPastes, put, rangeText, yankCursor, type Saved, type Snapshot } from "./edits.ts";
-import { charEnd, clampNormal, currentLineRange, motionRange, move, type Motion, type Pos, type Range, type Segment } from "./motions.ts";
+import { History, deleteRange, expandPastes, put, rangeText, replaceChar, yankCursor, type Saved, type Snapshot } from "./edits.ts";
+import {
+  charEnd,
+  clampNormal,
+  currentLineRange,
+  findCol,
+  motionRange,
+  move,
+  repeatFind,
+  type Find,
+  type FindKind,
+  type Motion,
+  type Pos,
+  type Range,
+  type Segment,
+} from "./motions.ts";
 import { highlightRows, visualRange, type LayoutRow, type RowSpan, type Selection } from "./visual.ts";
 
 type Operator = "d" | "c" | "y";
+
+interface CharPending {
+  key: "r" | FindKind;
+  operator: Operator | undefined;
+}
 
 /** pi's private editor state. It has no public cursor setter, so NORMAL mode writes this directly. */
 interface EditorState {
@@ -23,13 +42,25 @@ interface EditorState {
 
 const MOTIONS = new Set<string>(["h", "j", "k", "l", "w", "b", "e", "0", "$", "G"]);
 const OPERATORS = new Set<string>(["d", "c", "y"]);
+const FIND_KEYS = new Set<string>(["f", "t", "F", "T"]);
 
-function isMotion(key: string): key is Motion {
+function isMotion(key: string): key is Extract<Motion, string> {
   return MOTIONS.has(key);
 }
 
 function isOperator(key: string): key is Operator {
   return OPERATORS.has(key);
+}
+
+function isFindKey(key: string): key is FindKind {
+  return FIND_KEYS.has(key);
+}
+
+function isStrayUnit(data: string): boolean {
+  const code = data.length === 1 ? data.charCodeAt(0) : 0;
+  const isC1 = code >= 0x80 && code <= 0x9f;
+  const isSurrogateHalf = code >= 0xd800 && code <= 0xdfff;
+  return isC1 || isSurrogateHalf;
 }
 
 function printableKey(data: string): string | undefined {
@@ -91,6 +122,8 @@ class VimEditor extends CustomEditor {
   private anchor: Pos = { line: 0, col: 0 };
   private operator: Operator | undefined;
   private gPending = false;
+  private charPending: CharPending | undefined;
+  private lastFind: Find | undefined;
   private undoHistory = new History();
   private insertStart: Saved = EMPTY;
   private lastPut = "";
@@ -175,6 +208,20 @@ class VimEditor extends CustomEditor {
       this.handleInsert(data);
       return;
     }
+    // A click, or text pi or the app changed, can leave pi's cursor past the last character until the next render.
+    this.clampCursor();
+    // pi splits raw typed text into UTF-16 code units, so an emoji arrives as two halves. Drop those and raw C1
+    // controls rather than let pi write them into the draft; like any non-key, they cancel pending input.
+    if (isStrayUnit(data)) {
+      this.clearPending();
+      return;
+    }
+    const { charPending } = this;
+    if (charPending) {
+      this.clearPending();
+      this.pendingChar(charPending, printableKey(data));
+      return;
+    }
     if (this.mode === "normal") {
       this.handleNormal(data);
       return;
@@ -196,8 +243,7 @@ class VimEditor extends CustomEditor {
 
   private handleNormal(data: string): void {
     const { operator, gPending } = this;
-    this.operator = undefined;
-    this.gPending = false;
+    this.clearPending();
     if (matchesKey(data, "escape")) {
       const hasPending = operator !== undefined || gPending;
       if (!hasPending) super.handleInput(data);
@@ -231,22 +277,19 @@ class VimEditor extends CustomEditor {
       this.operator = operator;
       this.gPending = true;
       return;
-    } else if (isMotion(key)) {
-      motion = key;
-    }
-    const current = this.snapshot();
-    const { lines, cursor } = current;
-    if (operator) {
-      const range = key === operator ? currentLineRange(cursor) : motion && motionRange(lines, cursor, motion, operator, this.units);
-      if (range) this.operate(operator, range, current);
+    } else if (isFindKey(key)) {
+      this.charPending = { key, operator };
       return;
-    }
-    if (motion === "j" || motion === "k") {
-      this.moveVertically(lines, cursor, motion === "j" ? 1 : -1);
-      return;
+    } else {
+      motion = this.keyMotion(key);
     }
     if (motion) {
-      this.setCursor(move(lines, cursor, motion, this.units));
+      this.applyMotion(motion, operator);
+      return;
+    }
+    const current = this.snapshot();
+    if (operator) {
+      if (key === operator) this.operate(operator, currentLineRange(current.cursor), current);
       return;
     }
     if (isOperator(key)) {
@@ -256,9 +299,47 @@ class VimEditor extends CustomEditor {
     this.command(key, current);
   }
 
+  private keyMotion(key: string): Motion | undefined {
+    if (isMotion(key)) return key;
+    const isRepeat = key === ";" || key === ",";
+    return isRepeat && this.lastFind ? repeatFind(this.lastFind, key === ",") : undefined;
+  }
+
+  private applyMotion(motion: Motion, operator: Operator | undefined): void {
+    const current = this.snapshot();
+    const { lines, cursor } = current;
+    if (operator) {
+      const range = motionRange(lines, cursor, motion, operator, this.units);
+      if (range) this.operate(operator, range, current);
+      return;
+    }
+    if (motion === "j" || motion === "k") {
+      this.moveVertically(lines, cursor, motion === "j" ? 1 : -1);
+      return;
+    }
+    if (typeof motion === "object") {
+      const col = findCol(lines, cursor, motion, this.units);
+      // A failed find keeps the column `j`/`k` aim for, as in vim.
+      if (col !== undefined) this.setCursor({ line: cursor.line, col });
+      return;
+    }
+    this.setCursor(move(lines, cursor, motion, this.units));
+  }
+
+  private pendingChar(pending: CharPending, char: string | undefined): void {
+    if (char === undefined) return;
+    if (pending.key === "r") {
+      const current = this.snapshot();
+      this.change(this.saved(current), replaceChar(current.lines, current.cursor, char, this.units));
+      return;
+    }
+    this.lastFind = { kind: pending.key, char, repeat: false };
+    this.applyMotion(this.lastFind, pending.operator);
+  }
+
   private handleVisual(data: string): void {
     const { gPending } = this;
-    this.gPending = false;
+    this.clearPending();
     if (matchesKey(data, "escape")) {
       this.leaveVisual();
       return;
@@ -283,19 +364,20 @@ class VimEditor extends CustomEditor {
     }
     if (gPending || key === "g") {
       this.gPending = !gPending;
-      if (gPending && key === "g") this.setCursor(move(this.getLines(), this.getCursor(), "gg", this.units));
+      if (gPending && key === "g") this.applyMotion("gg", undefined);
       return;
     }
-    const { lines, cursor } = this.snapshot();
-    if (key === "j" || key === "k") {
-      this.moveVertically(lines, cursor, key === "j" ? 1 : -1);
+    if (isFindKey(key)) {
+      this.charPending = { key, operator: undefined };
       return;
     }
-    if (isMotion(key)) {
-      this.setCursor(move(lines, cursor, key, this.units));
+    const motion = this.keyMotion(key);
+    if (motion) {
+      this.applyMotion(motion, undefined);
       return;
     }
-    if (!isOperator(key)) return;
+    if (!isOperator(key) && key !== "x") return;
+    const lines = this.getLines();
     const range = visualRange(lines, this.selection(), this.units);
     this.mode = "normal";
     this.operate(key, range, { lines, cursor: range.start });
@@ -307,19 +389,32 @@ class VimEditor extends CustomEditor {
 
   private leaveVisual(): void {
     this.mode = "normal";
-    this.gPending = false;
+    this.clearPending();
     this.tui.requestRender();
   }
 
+  private clearPending(): void {
+    this.operator = undefined;
+    this.gPending = false;
+    this.charPending = undefined;
+  }
+
+  /** Pending input and a selection belong to the old text and cursor, so a host change or a click drops them. */
+  private dropPending(): void {
+    if (this.isVisual()) this.leaveVisual();
+    else this.clearPending();
+  }
+
   // pi calls these after the key handler returns: Ctrl+G's external editor and the Ctrl+V paste are asynchronous.
+  // Extensions replace the draft through `ctx.ui.setEditorText` at any time.
   override setText(text: string): void {
     super.setText(text);
-    if (this.isVisual()) this.leaveVisual();
+    this.dropPending();
   }
 
   override insertTextAtCursor(text: string): void {
     super.insertTextAtCursor(text);
-    if (this.isVisual()) this.leaveVisual();
+    this.dropPending();
   }
 
   // pi may leave its cursor past a row's last character (and keeps its sticky column from there), while NORMAL sits
@@ -371,21 +466,32 @@ class VimEditor extends CustomEditor {
       case "P":
         this.putClipboard(key === "P");
         return;
+      case "x": {
+        const range = motionRange(lines, cursor, "l", "d", this.units);
+        if (range) this.operate("x", range, current);
+        return;
+      }
+      case "r":
+        this.charPending = { key, operator: undefined };
+        return;
       case "u":
         this.restore(this.undoHistory.undo(this.saved(current)));
     }
   }
 
-  private operate(operator: Operator, range: Range, before: Snapshot): void {
-    const text = rangeText(before.lines, range);
-    if (text !== "") this.copy(text);
+  /** `x` deletes like `d` but leaves the clipboard alone, so deleting a stray character never loses a copied URL. */
+  private operate(operator: Operator | "x", range: Range, before: Snapshot): void {
+    if (operator !== "x") {
+      const text = rangeText(before.lines, range);
+      if (text !== "") this.copy(text);
+    }
     if (operator === "y") {
       this.setCursor(yankCursor(before.lines, before.cursor, range, this.units));
       return;
     }
     const after = deleteRange(before.lines, range, operator === "c", this.units);
     const saved = this.saved(before);
-    if (operator === "d") {
+    if (operator !== "c") {
       this.change(saved, after);
       return;
     }
@@ -465,6 +571,14 @@ class VimEditor extends CustomEditor {
     this.onChange?.(this.getText());
   }
 
+  private clampCursor(): void {
+    const { lines, cursor } = this.snapshot();
+    const clamped = clampNormal(lines, cursor, this.units);
+    const state = this.editorState();
+    state.cursorLine = clamped.line;
+    state.cursorCol = clamped.col;
+  }
+
   private setCursor(cursor: Pos): void {
     const state = this.editorState();
     state.cursorLine = cursor.line;
@@ -478,9 +592,10 @@ class VimEditor extends CustomEditor {
   override handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     const result = super.handleMouse(event);
     // A click moves pi's cursor, even onto the clamped one we saved, so `j`/`k` must not resume the old raw cursor.
+    // Pending input belongs to the old position: `df` then a click must not delete from the clicked spot.
     if (result?.handled) {
       this.vertical = undefined;
-      if (this.isVisual()) this.leaveVisual();
+      this.dropPending();
     }
     return result;
   }
@@ -490,14 +605,8 @@ class VimEditor extends CustomEditor {
   }
 
   override render(width: number): string[] {
-    if (this.supported && this.mode !== "insert") {
-      // pi or the app may change the text behind our back (history, Ctrl+C); keep the cursor on a character.
-      const { lines, cursor } = this.snapshot();
-      const clamped = clampNormal(lines, cursor, this.units);
-      const state = this.editorState();
-      state.cursorLine = clamped.line;
-      state.cursorCol = clamped.col;
-    }
+    // pi or the app may change the text behind our back (history, Ctrl+C); keep the cursor on a character.
+    if (this.supported && this.mode !== "insert") this.clampCursor();
     this.syncCursorShape();
     return super.render(width);
   }

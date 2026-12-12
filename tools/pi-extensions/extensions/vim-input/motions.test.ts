@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { clampNormal, motionRange, move, type Pos, type Segment } from "./motions.ts";
+import { clampNormal, findCol, motionRange, move, repeatFind, type Find, type FindKind, type Pos, type Segment } from "./motions.ts";
 
 const at = (line: number, col: number): Pos => ({ line, col });
+const find = (kind: FindKind, char: string): Find => ({ kind, char, repeat: false });
+const oneLine = (start: number, end: number) => ({ start: at(0, start), end: at(0, end), linewise: false });
 
 test("h and l move within the line and stop at its ends", () => {
   const lines = ["abc"];
@@ -111,4 +113,58 @@ test("a large-paste marker is one character for motions and ranges", () => {
   assert.deepEqual(clampNormal(lines, at(0, 10), keepMarker), at(0, 2), "never inside a marker");
   assert.deepEqual(motionRange(lines, at(0, 2), "l", "d", keepMarker), { start: at(0, 2), end: at(0, afterMarker), linewise: false });
   assert.deepEqual(motionRange([marker], at(0, 0), "w", "d", keepMarker), { start: at(0, 0), end: at(0, marker.length), linewise: false });
+});
+
+test("f t F T find a character on the cursor's line, and fail when it is not there", () => {
+  const lines = ["a,b,c,d", "x"];
+  assert.equal(findCol(lines, at(0, 0), find("f", ",")), 1);
+  assert.equal(findCol(lines, at(0, 1), find("f", ",")), 3, "the character under the cursor does not count");
+  assert.equal(findCol(lines, at(0, 0), find("t", "c")), 3, "t: just before the match");
+  assert.equal(findCol(lines, at(0, 6), find("F", ",")), 5);
+  assert.equal(findCol(lines, at(0, 6), find("T", "b")), 3, "T: just after the match");
+  assert.equal(findCol(lines, at(0, 6), find("f", ",")), undefined, "no match after the cursor");
+  assert.equal(findCol(lines, at(0, 0), find("F", ",")), undefined, "no match before the cursor");
+  assert.equal(findCol(lines, at(0, 0), find("f", "x")), undefined, "never searches another line");
+});
+
+test("; repeats a find and , reverses it; after t and T they skip the match next to the cursor", () => {
+  const lines = ["a,b,c"];
+  const f = find("f", ",");
+  assert.equal(findCol(lines, at(0, 1), repeatFind(f, false)), 3);
+  assert.equal(findCol(lines, at(0, 3), repeatFind(f, true)), 1);
+  const t = find("t", ",");
+  assert.equal(findCol(lines, at(0, 0), t), 0, "t next to its match stays put");
+  assert.equal(findCol(lines, at(0, 0), repeatFind(t, false)), 2);
+  assert.equal(findCol(lines, at(0, 4), find("T", ",")), 4, "T next to its match stays put");
+  assert.equal(findCol(lines, at(0, 4), repeatFind(t, true)), 2);
+  assert.equal(findCol(lines, at(0, 2), repeatFind(t, false)), undefined, "no further match");
+  const longer = ["a,b,c,d"];
+  assert.equal(findCol(longer, at(0, 3), repeatFind(find("F", ","), true)), 5, ", after F searches forward");
+  assert.equal(findCol(longer, at(0, 2), repeatFind(find("T", ","), true)), 4, ", after T searches forward");
+});
+
+test("find ranges: f and t include the landing character, F and T stop short of the cursor's", () => {
+  const lines = ["a,b,c,d"];
+  assert.deepEqual(motionRange(lines, at(0, 0), find("f", ","), "d"), oneLine(0, 2));
+  assert.deepEqual(motionRange(lines, at(0, 0), find("t", "c"), "d"), oneLine(0, 4));
+  assert.deepEqual(motionRange(lines, at(0, 0), find("t", ","), "d"), oneLine(0, 1), "t next to its match: the cursor character");
+  assert.deepEqual(motionRange(lines, at(0, 6), find("F", "b"), "d"), oneLine(2, 6));
+  assert.deepEqual(motionRange(lines, at(0, 6), find("T", "b"), "d"), oneLine(3, 6));
+  assert.deepEqual(motionRange(lines, at(0, 6), find("T", ","), "d"), oneLine(6, 6), "T next to its match: nothing");
+  assert.equal(motionRange(lines, at(0, 0), find("f", "z"), "d"), undefined, "a failed search has no range");
+  assert.equal(motionRange(lines, at(0, 0), find("F", ","), "d"), undefined);
+});
+
+test("finds match whole graphemes, and a paste marker is one character", () => {
+  const lines = ["a😀b👍🏽c"];
+  assert.equal(findCol(lines, at(0, 0), find("f", "👍🏽")), 4);
+  assert.equal(findCol(lines, at(0, 0), find("f", "👍")), undefined, "the emoji without its skin tone is another character");
+  assert.equal(findCol(lines, at(0, 8), find("T", "😀")), 3);
+  assert.equal(findCol(lines, at(0, 0), find("t", "b")), 1, "t lands on the emoji's start");
+  assert.deepEqual(motionRange(lines, at(0, 0), find("f", "👍🏽"), "d"), oneLine(0, 8), "the range ends past the whole grapheme");
+  const withMarker = [`a${marker}b`];
+  const markerEnd = 1 + marker.length;
+  assert.equal(findCol(withMarker, at(0, 0), find("t", "b"), keepMarker), 1);
+  assert.equal(findCol(withMarker, at(0, 0), find("f", "["), keepMarker), undefined, "never inside a marker");
+  assert.equal(findCol(withMarker, at(0, markerEnd), find("F", "a"), keepMarker), 0);
 });

@@ -3,7 +3,15 @@ export interface Pos {
   col: number;
 }
 
-export type Motion = "h" | "j" | "k" | "l" | "w" | "b" | "e" | "0" | "$" | "gg" | "G";
+export type FindKind = "f" | "t" | "F" | "T";
+
+export interface Find {
+  kind: FindKind;
+  char: string;
+  repeat: boolean;
+}
+
+export type Motion = "h" | "j" | "k" | "l" | "w" | "b" | "e" | "0" | "$" | "gg" | "G" | Find;
 
 /**
  * Text an operator acts on. Charwise ranges run from `start` up to, but not including, `end`.
@@ -149,8 +157,35 @@ function wordTarget(all: Cell[], here: number, motion: "w" | "b" | "e"): number 
   return motion === "b" ? wordStartBackward(all, here) : wordEnd(all, here);
 }
 
+function isForward(kind: FindKind): boolean {
+  return kind === "f" || kind === "t";
+}
+
+/** The column a find lands on in the cursor's line, or undefined when the character is not there. */
+export function findCol(lines: string[], cursor: Pos, find: Find, segment = graphemeSegment): number | undefined {
+  const units = [...segment(lines[cursor.line] ?? "")];
+  const here = units.findIndex((unit) => unit.index === cursor.col);
+  const forward = isForward(find.kind);
+  const till = find.kind === "t" || find.kind === "T";
+  // A repeated `t`/`T` skips a match next to the cursor: landing in front of it would leave the cursor where it is
+  // (vim's default, `cpo` without `;`).
+  const skip = till && find.repeat ? 2 : 1;
+  const match = forward
+    ? units.findIndex((unit, index) => index >= here + skip && unit.segment === find.char)
+    : units.findLastIndex((unit, index) => index <= here - skip && unit.segment === find.char);
+  if (match === -1) return undefined;
+  const landing = till ? match - (forward ? 1 : -1) : match;
+  return units[landing]?.index;
+}
+
+const OPPOSITE = { f: "F", F: "f", t: "T", T: "t" } as const satisfies Record<FindKind, FindKind>;
+
+export function repeatFind(last: Find, reverse: boolean): Find {
+  return { kind: reverse ? OPPOSITE[last.kind] : last.kind, char: last.char, repeat: true };
+}
+
 /** Where `motion` moves the NORMAL-mode cursor. Plain `j`/`k` move by display row in the editor; here they are logical, for operators. */
-export function move(lines: string[], cursor: Pos, motion: Motion, segment = graphemeSegment): Pos {
+export function move(lines: string[], cursor: Pos, motion: Exclude<Motion, Find>, segment = graphemeSegment): Pos {
   switch (motion) {
     case "h":
       return stepChar(lines, cursor, -1, segment);
@@ -193,7 +228,7 @@ export function currentLineRange(cursor: Pos): Range {
 
 /**
  * The range `operator` + `motion` acts on, or undefined when the motion fails (vim then does nothing).
- * `h` `l` `w` `b` `0` are exclusive, `e` `$` inclusive, `j` `k` `gg` `G` linewise.
+ * `h` `l` `w` `b` `0` `F` `T` are exclusive, `e` `$` `f` `t` inclusive, `j` `k` `gg` `G` linewise.
  */
 export function motionRange(
   lines: string[],
@@ -202,6 +237,12 @@ export function motionRange(
   operator: "d" | "c" | "y",
   segment = graphemeSegment,
 ): Range | undefined {
+  if (typeof motion === "object") {
+    const col = findCol(lines, cursor, motion, segment);
+    if (col === undefined) return undefined;
+    const target = { line: cursor.line, col };
+    return isForward(motion.kind) ? charwise(cursor, { line: cursor.line, col: charEnd(lines, target, segment) }) : charwise(target, cursor);
+  }
   if (motion === "l") return charwise(cursor, { line: cursor.line, col: charEnd(lines, cursor, segment) });
   if (motion === "$") return charwise(cursor, { line: cursor.line, col: lineEnd(lines, cursor.line) });
   if (motion !== "w" && motion !== "b" && motion !== "e") {

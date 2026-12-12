@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { History, deleteRange, expandPastes, put, rangeText, yankCursor, type Saved } from "./edits.ts";
+import { History, deleteRange, expandPastes, put, rangeText, replaceChar, yankCursor, type Saved } from "./edits.ts";
 import { currentLineRange, motionRange, type Pos } from "./motions.ts";
 
 const at = (line: number, col: number): Pos => ({ line, col });
@@ -53,6 +53,13 @@ test("cw keeps the space after the word", () => {
   const cw = motionRange(lines, at(0, 0), "w", "c");
   assert.ok(cw);
   assert.deepEqual(deleteRange(lines, cw, true).lines, [" bar", "baz"]);
+});
+
+test("r replaces the whole grapheme under the cursor with a whole grapheme, and the cursor stays", () => {
+  assert.deepEqual(replaceChar(["foo"], at(0, 0), "X"), { lines: ["Xoo"], cursor: at(0, 0) });
+  assert.deepEqual(replaceChar(["a😀b"], at(0, 1), "X"), { lines: ["aXb"], cursor: at(0, 1) });
+  assert.deepEqual(replaceChar(["abc", "d"], at(0, 1), "👍🏽"), { lines: ["a👍🏽c", "d"], cursor: at(0, 1) });
+  assert.deepEqual(replaceChar(["", "x"], at(0, 0), "X"), { lines: ["", "x"], cursor: at(0, 0) }, "an empty line has nothing to replace");
 });
 
 test("p and P put whole lines below and above when the text ends with a newline", () => {
