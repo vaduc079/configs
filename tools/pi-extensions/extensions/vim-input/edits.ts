@@ -46,6 +46,25 @@ export function yankCursor(lines: string[], cursor: Pos, range: Range, segment?:
   return range.start.line === cursor.line ? cursor : firstNonBlank(lines, range.start.line, segment);
 }
 
+const INDENT = "  ";
+
+/**
+ * `>` adds INDENT to, and `<` removes up to INDENT's width of leading spaces from, each non-empty line from `first`
+ * to `last`. `shifts[line]` is how far that line's text moved, so a selection on it can follow its characters.
+ */
+export function indentLines(lines: string[], first: number, last: number, direction: ">" | "<"): { lines: string[]; shifts: number[] } {
+  const shifts = lines.map((text, line) => {
+    const isTouched = line >= first && line <= last && text !== "";
+    if (!isTouched) return 0;
+    if (direction === ">") return INDENT.length;
+    const removed = Math.min(INDENT.length, text.search(/[^ ]|$/u));
+    // 0, not -0, so an untouched line compares equal to one that did not move.
+    return removed === 0 ? 0 : -removed;
+  });
+  const shifted = lines.map((text, line) => (shifts[line] > 0 ? INDENT + text : text.slice(-shifts[line])));
+  return { lines: shifted, shifts };
+}
+
 const PASTE_MARKER = /\[paste #(\d+)( (\+\d+ lines|\d+ chars))?\]/gu;
 
 export function expandPastes(text: string, pastes: ReadonlyMap<number, string>): string {

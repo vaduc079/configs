@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { History, deleteRange, expandPastes, put, rangeText, replaceChar, yankCursor, type Saved } from "./edits.ts";
+import { History, deleteRange, expandPastes, indentLines, put, rangeText, replaceChar, yankCursor, type Saved } from "./edits.ts";
 import { currentLineRange, motionRange, type Pos } from "./motions.ts";
 
 const at = (line: number, col: number): Pos => ({ line, col });
@@ -135,4 +135,20 @@ test("history keeps the paste map, and a changed paste behind the same marker is
   assert.ok(history.record(replaced, deleted));
   assert.deepEqual(history.undo(deleted), replaced);
   assert.deepEqual(history.undo(replaced), pasted);
+});
+
+test("> indents every non-empty line in the range by 2 spaces and reports each line's shift", () => {
+  const lines = ["above", "one", "", "  two", "below"];
+  assert.deepEqual(indentLines(lines, 1, 3, ">"), {
+    lines: ["above", "  one", "", "    two", "below"],
+    shifts: [0, 2, 0, 2, 0],
+  });
+});
+
+test("< removes up to 2 leading spaces from each line in the range", () => {
+  const lines = ["   three", " one", "none", "", "    four"];
+  assert.deepEqual(indentLines(lines, 0, 3, "<"), {
+    lines: [" three", "one", "none", "", "    four"],
+    shifts: [-2, -1, 0, 0, 0],
+  });
 });

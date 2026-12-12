@@ -8,7 +8,18 @@ import {
   type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { DEFAULT_SHAPE, topBorder, wantedShape, type Mode } from "./indicator.ts";
-import { History, deleteRange, expandPastes, put, rangeText, replaceChar, yankCursor, type Saved, type Snapshot } from "./edits.ts";
+import {
+  History,
+  deleteRange,
+  expandPastes,
+  indentLines,
+  put,
+  rangeText,
+  replaceChar,
+  yankCursor,
+  type Saved,
+  type Snapshot,
+} from "./edits.ts";
 import {
   charEnd,
   clampNormal,
@@ -24,6 +35,7 @@ import {
   type Range,
   type Segment,
 } from "./motions.ts";
+import { insideEmptyPair, pairAction } from "./pairs.ts";
 import { highlightRows, visualRange, type LayoutRow, type RowSpan, type Selection } from "./visual.ts";
 
 type Operator = "d" | "c" | "y";
@@ -75,6 +87,7 @@ type MoveCursor = (deltaLine: number, deltaCol: number) => void;
 type LayoutText = (width: number) => LayoutRow[];
 /** pi's private `buildVisualLineMap(width)`: which logical line and columns each `layoutText` row shows. */
 type BuildVisualLineMap = (width: number) => RowSpan[];
+type InsertCharacter = (char: string, skipUndoCoalescing?: boolean) => void;
 
 function readMethod<T>(editor: object, name: string): T | undefined {
   const method: unknown = Reflect.get(editor, name);
@@ -157,13 +170,18 @@ class VimEditor extends CustomEditor {
     });
     const baseLayout = readMethod<LayoutText>(this, "layoutText");
     const visualLineMap = readMethod<BuildVisualLineMap>(this, "buildVisualLineMap");
+    const baseInsert = readMethod<InsertCharacter>(this, "insertCharacter");
+    const baseBackspace = readMethod<() => void>(this, "handleBackspace");
+    const moveCursor = this.piMoveCursor;
     const { terminal } = this.tui;
     const { start, stop } = terminal as Partial<Terminal>;
     const supported =
       baseLayout !== undefined &&
       visualLineMap !== undefined &&
+      baseInsert !== undefined &&
+      baseBackspace !== undefined &&
       readEditorState(this) !== undefined &&
-      this.piMoveCursor !== undefined &&
+      moveCursor !== undefined &&
       this.units !== undefined &&
       readPastes(this) !== undefined &&
       typeof Reflect.get(this, "pasteCounter") === "number" &&
@@ -192,6 +210,33 @@ class VimEditor extends CustomEditor {
       const rows = baseLayout(width);
       if (!this.isVisual()) return rows;
       return highlightRows(rows, visualLineMap(width), this.getLines(), this.selection(), selectionStyle, this.units);
+    });
+    // Auto-closing pairs hook pi's typed-key and Backspace methods, so jumps, menus, paste, Ctrl+W/U and undo never
+    // pair. Stepping over a closer is pi's Right, which keeps undo, history browsing and graphemes as they are.
+    Reflect.set(this, "insertCharacter", (char: string, skipUndoCoalescing?: boolean) => {
+      const action = this.mode === "insert" ? pairAction(this.cursorLineText(), this.editorState().cursorCol, char) : undefined;
+      if (action?.kind === "step") {
+        moveCursor(0, 1);
+        return;
+      }
+      baseInsert(char, skipUndoCoalescing);
+      if (action?.kind !== "open") return;
+      // pi types the key alone, so the opener keeps pi's undo grouping and can still trigger autocomplete; the closer
+      // then goes in after the cursor without moving it.
+      const state = this.editorState();
+      const line = this.cursorLineText();
+      state.lines[state.cursorLine] = line.slice(0, state.cursorCol) + action.closer + line.slice(state.cursorCol);
+      this.onChange?.(this.getText());
+    });
+    Reflect.set(this, "handleBackspace", () => {
+      const inPair = this.mode === "insert" && insideEmptyPair(this.cursorLineText(), this.editorState().cursorCol);
+      // pi takes its undo snapshot first, so its undo brings back both halves.
+      baseBackspace();
+      if (!inPair) return;
+      const state = this.editorState();
+      const line = this.cursorLineText();
+      state.lines[state.cursorLine] = line.slice(0, state.cursorCol) + line.slice(state.cursorCol + 1);
+      this.onChange?.(this.getText());
     });
   }
 
@@ -376,11 +421,26 @@ class VimEditor extends CustomEditor {
       this.applyMotion(motion, undefined);
       return;
     }
+    if (key === ">" || key === "<") {
+      this.indentSelection(key);
+      return;
+    }
     if (!isOperator(key) && key !== "x") return;
     const lines = this.getLines();
     const range = visualRange(lines, this.selection(), this.units);
     this.mode = "normal";
     this.operate(key, range, { lines, cursor: range.start });
+  }
+
+  /** VISUAL stays on, and both selection ends move with their line's text, so `>` again shifts the same text. */
+  private indentSelection(direction: ">" | "<"): void {
+    const current = this.snapshot();
+    const { anchor } = this;
+    const { cursor } = current;
+    const { lines, shifts } = indentLines(current.lines, Math.min(anchor.line, cursor.line), Math.max(anchor.line, cursor.line), direction);
+    const follow = (pos: Pos) => clampNormal(lines, { line: pos.line, col: Math.max(0, pos.col + shifts[pos.line]) }, this.units);
+    this.anchor = follow(anchor);
+    this.change(this.saved(current), { lines, cursor: follow(cursor) });
   }
 
   private selection(): Selection {
@@ -562,6 +622,11 @@ class VimEditor extends CustomEditor {
   private editorState(): EditorState {
     // `supported` checked the shape at construction; pi replaces the object on submit but keeps its fields.
     return readEditorState(this) as EditorState;
+  }
+
+  private cursorLineText(): string {
+    const { lines, cursorLine } = this.editorState();
+    return lines[cursorLine] ?? "";
   }
 
   private write({ lines, cursor }: Snapshot): void {
