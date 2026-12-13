@@ -66,12 +66,7 @@ export default {
         hosts([
           "youtube.com",
           "*.youtube.com",
-          "shopee.vn",
-          "*.shopee.vn",
           "x.com",
-          "tailscale.com",
-          "*.tailscale.com",
-          "*.discord.com"
         ]),
         contains("google.com/maps"),
       ],
