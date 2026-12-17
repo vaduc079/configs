@@ -20,12 +20,23 @@ source_if_exists() {
   [[ -r "$1" && -f "$1" ]] && source "$1"
 }
 
+source_dir() {
+  local dir=$1 file
+  [[ -d $dir ]] || return 0
+  for file in "$dir"/*(DN-.); do
+    case ${file:t} in
+      .gitkeep|.DS_Store) continue ;;
+    esac
+    [[ -r $file ]] && source "$file"
+  done
+}
+
 # load local env
 source_if_exists $ZDOTDIR/.shenv
 
 # set aliases
 source $HOME/.aliases
-source_if_exists $HOME/.aliases.sb
+source_dir $ZDOTDIR/aliases
 
 # load keybindings
 source $ZDOTDIR/.keybindings
@@ -62,9 +73,7 @@ complete -C '/usr/local/bin/aws_completer' aws
 ##################
 # custom scripts #
 ##################
-source_if_exists $ZDOTDIR/scripts/local_env_toggle.sh
-source $ZDOTDIR/scripts/yazi_wrapper.sh
-source $ZDOTDIR/scripts/git_wt_wrapper.zsh
+source_dir $ZDOTDIR/functions
 
 # let gpg know where to read input from
 [[ -n $TTY ]] && export GPG_TTY=$TTY

@@ -23,3 +23,4 @@ pi_modules
 .config/finicky/shopback.ts
 /.config/rex/ssh_config
 /.config/rex/machine.lua
+.config/zsh/aliases/*
