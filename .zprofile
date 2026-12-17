@@ -3,8 +3,7 @@
 export CLICOLOR=1
 export EDITOR=nvim
 export HOMEBREW_NO_ANALYTICS=1
-# for shopback repositories
-export SB_GIT_HOOKS_DIR=$HOME/.sb-git-hooks
+export HOMEBREW_NO_AUTO_UPDATE=1
 
 export FZF_DEFAULT_OPTS=" \
  -m --highlight-line --pointer=''\
@@ -45,7 +44,7 @@ export INFOPATH="/opt/homebrew/share/info:${INFOPATH:-}"
 FPATH=/opt/homebrew/share/zsh/site-functions:$FPATH
 
 # The next line updates PATH for the Google Cloud SDK.
-if [ -f '/Users/duc.vu/projects/apps/google-cloud-sdk/path.zsh.inc' ]; then . '/Users/duc.vu/projects/apps/google-cloud-sdk/path.zsh.inc'; fi
+if [ -f "$HOME/projects/apps/google-cloud-sdk/path.zsh.inc" ]; then . "$HOME/projects/apps/google-cloud-sdk/path.zsh.inc"; fi
 
 # bun
 export BUN_INSTALL="$HOME/.bun"

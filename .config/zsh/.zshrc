@@ -1,6 +1,5 @@
 #!/bin/zsh
 export ZDOTDIR=$HOME/.config/zsh
-export HOMEBREW_NO_AUTO_UPDATE=1
 export PI_CACHE_RETENTION=long
 
 # history
@@ -13,9 +12,6 @@ setopt HIST_IGNORE_SPACE
 setopt INC_APPEND_HISTORY
 
 bindkey -v
-
-# The following lines were added by compinstall
-zstyle :compinstall filename '$HOME/.zshrc'
 
 # completion
 zstyle ':completion:*' menu select
@@ -56,7 +52,7 @@ fi
 source $ZDOTDIR/.plugins
 
 # The next line enables shell command completion for gcloud.
-if [ -f '/Users/duc.vu/projects/apps/google-cloud-sdk/completion.zsh.inc' ]; then . '/Users/duc.vu/projects/apps/google-cloud-sdk/completion.zsh.inc'; fi
+if [ -f "$HOME/projects/apps/google-cloud-sdk/completion.zsh.inc" ]; then . "$HOME/projects/apps/google-cloud-sdk/completion.zsh.inc"; fi
 
 # autocomplete
 autoload -U +X bashcompinit && bashcompinit
@@ -84,4 +80,4 @@ _cached_init zoxide init zsh
 eval "$(/opt/homebrew/bin/mise activate zsh)"
 
 # bun completions
-[ -s "/Users/duc.vu/.bun/_bun" ] && source "/Users/duc.vu/.bun/_bun"
+[ -s "$HOME/.bun/_bun" ] && source "$HOME/.bun/_bun"
