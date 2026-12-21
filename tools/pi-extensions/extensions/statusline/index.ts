@@ -1,12 +1,13 @@
+import fs from "node:fs";
 import path from "node:path";
-import type { ExtensionAPI, ExtensionContext, Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionContext, SettingsManager, type Theme, type ThemeColor } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { configFile, readConfig } from "../../src/config.ts";
 import { LINES_STATUS_PREFIX, STATUS_LINE_CLICK, type StatusLineClick } from "../../src/status.ts";
 
-const ICON_FOLDER = "\uf07b";
-const ICON_BRANCH = "\uf418";
-const ICON_CONTEXT = "\u{f01bc}";
 const SEP = " · ";
+const SECTIONS = ["model", "dir", "branch", "context", "usage", "cache"] as const;
+type Section = (typeof SECTIONS)[number];
 
 type Limit = { utilization: number; resetAt: number };
 type Limits = { fiveHour?: Limit; sevenDay?: Limit; status?: string };
@@ -23,10 +24,18 @@ const THINKING_COLOR: Record<string, ThemeColor> = {
   max: "thinkingMax",
 };
 
-function formatTokens(n: number): string {
-  if (n < 1000) return `${n}`;
-  if (n < 1_000_000) return `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k`;
-  return `${(n / 1_000_000).toFixed(2).replace(/\.?0+$/, "")}M`;
+function isSection(value: unknown): value is Section {
+  return SECTIONS.includes(value as Section);
+}
+
+function loadHidden(file: string): Set<Section> {
+  const config = readConfig(file) as { hidden?: unknown } | null | undefined;
+  if (config === undefined) return new Set();
+  const hidden = config?.hidden;
+  if (!Array.isArray(hidden) || !hidden.every(isSection)) {
+    throw new Error(`${file}: "hidden" must be an array of ${SECTIONS.join(", ")}.`);
+  }
+  return new Set(hidden);
 }
 
 // 5h window: hours, then minutes. 7d window: days, then hours, then minutes.
@@ -49,23 +58,26 @@ function parseLimit(headers: Record<string, string>, window: "5h" | "7d"): Limit
 function renderModel(ctx: ExtensionContext, thinking: string, theme: Theme): string {
   const model = ctx.model;
   if (!model) return theme.fg("dim", "no model");
-  const name = theme.fg("accent", model.name.replace(/^Claude /, ""));
+  // No theme color is bright magenta, so use the terminal's palette color 13 directly.
+  const name = `\x1b[38;5;13m${model.name.replace(/^Claude /, "")}\x1b[39m`;
   if (!model.reasoning) return name;
-  return `${name} ${theme.fg(THINKING_COLOR[thinking] ?? "muted", thinking)}`;
+  return `${name}${theme.fg("dim", SEP)}${theme.fg(THINKING_COLOR[thinking] ?? "muted", thinking)}`;
 }
 
-function renderContext(ctx: ExtensionContext, theme: Theme): string | undefined {
+// Percent of the way to auto-compaction, which pi triggers once tokens exceed contextWindow - reserveTokens.
+// With auto-compaction off, percent of the whole window.
+function renderContext(ctx: ExtensionContext, pi: ExtensionAPI, theme: Theme): string | undefined {
   const usage = ctx.getContextUsage();
-  if (!usage) return undefined;
-  const pct = Math.round(usage.percent ?? 0);
-  const barColor = pct >= 90 ? "error" : pct >= 70 ? "warning" : "success";
-  const filled = Math.min(10, Math.floor(pct / 10));
-  const bar = theme.fg(barColor, "█".repeat(filled)) + theme.fg("dim", "░".repeat(10 - filled));
-  const tokenCount = usage.tokens ?? 0;
-  const tokenColor = tokenCount >= 500_000 ? "error" : tokenCount >= 200_000 ? "warning" : "muted";
-  const tokens = theme.fg(tokenColor, usage.tokens == null ? "?" : formatTokens(tokenCount));
-  const label = `${theme.fg("muted", `${pct}% (`)}${tokens}${theme.fg("muted", `/${formatTokens(usage.contextWindow)})`)}`;
-  return `${theme.fg("muted", ICON_CONTEXT)} ${bar} ${label}`;
+  if (!usage || !ctx.model) return undefined;
+  if (usage.tokens === null) return `${theme.fg("muted", "ctx")} ?`;
+  // pi resolves per-model reserveTokens overrides in SettingsManager and does not export the resolver.
+  const compaction = SettingsManager.inMemory(pi.getSettings()).getCompactionSettings(ctx.model);
+  const limit = compaction.enabled ? usage.contextWindow - compaction.reserveTokens : usage.contextWindow;
+  // A reserve at least the window's size leaves no room before compaction, so show it as full.
+  const pct = limit > 0 ? Math.round((usage.tokens / limit) * 100) : 100;
+  const text = `${pct}%`;
+  const colored = pct >= 90 ? theme.fg("error", text) : pct >= 70 ? theme.fg("warning", text) : text;
+  return `${theme.fg("muted", "ctx")} ${colored}`;
 }
 
 // Cache hit rate of the latest response on the current branch, computed like pi's built-in footer:
@@ -94,10 +106,11 @@ function renderLimits(limits: Limits, theme: Theme): string | undefined {
   const blocked = limits.status === "rejected";
   const part = (limit: Limit, useDays: boolean) => {
     const left = Math.round(100 - limit.utilization * 100);
-    const color = blocked || left < 25 ? "error" : "warning";
-    return theme.fg(color, `${formatCountdown(limit.resetAt, useDays)}:${left}%`);
+    const low = blocked || left < 25;
+    const pct = low ? theme.fg(blocked || left < 10 ? "error" : "warning", `${left}%`) : `${left}%`;
+    return `${theme.fg("muted", formatCountdown(limit.resetAt, useDays))} ${pct}`;
   };
-  return `${part(fiveHour, false)}${theme.fg("dim", " - ")}${part(sevenDay, true)}`;
+  return `${part(fiveHour, false)}${theme.fg("dim", SEP)}${part(sevenDay, true)}`;
 }
 
 // x-litellm-key-spend is the key's total before this request, so it trails by one call.
@@ -133,6 +146,27 @@ export default function (pi: ExtensionAPI) {
   let spend: Spend | undefined;
   let requestRender: (() => void) | undefined;
   const rerender = () => requestRender?.();
+  const file = configFile("statusline");
+  let hidden = loadHidden(file);
+  const show = (section: Section) => !hidden.has(section);
+
+  pi.registerCommand("statusline", {
+    description: `Toggle a status line section: ${SECTIONS.join(", ")}`,
+    getArgumentCompletions: (prefix) =>
+      SECTIONS.filter((s) => s.startsWith(prefix.trim())).map((s) => ({ value: s, label: `${s} (${show(s) ? "shown" : "hidden"})` })),
+    handler: async (args, ctx) => {
+      const arg = args.trim();
+      if (!arg) return ctx.ui.notify(SECTIONS.map((s) => `${s}: ${show(s) ? "shown" : "hidden"}`).join(", "), "info");
+      if (!isSection(arg)) return ctx.ui.notify(`Usage: /statusline <${SECTIONS.join("|")}>`, "error");
+      // Start from the file, not memory, so a toggle made in another pi session is kept.
+      const next = loadHidden(file);
+      if (next.has(arg)) next.delete(arg);
+      else next.add(arg);
+      fs.writeFileSync(file, `${JSON.stringify({ hidden: SECTIONS.filter((s) => next.has(s)) }, null, 2)}\n`);
+      hidden = next;
+      rerender();
+    },
+  });
 
   pi.on("after_provider_response", (event, ctx) => {
     const provider = ctx.model?.provider;
@@ -186,17 +220,18 @@ export default function (pi: ExtensionAPI) {
           const lineStatuses = statuses.filter(([key]) => key.startsWith(LINES_STATUS_PREFIX)).map(([key, text]) => ({ key, lines: text.split("\n") }));
           rows = lineStatuses.flatMap(({ key, lines }) => lines.map((_, line) => ({ key, line })));
           const below = lineStatuses.flatMap(({ lines }) => lines).map((line) => truncateToWidth(line, width));
+          const provider = ctx.model?.provider;
           const parts = [
-            renderModel(ctx, pi.getThinkingLevel(), theme),
-            `${theme.fg("success", ICON_FOLDER)} ${theme.fg("success", path.basename(ctx.cwd))}`,
-            branch ? `${theme.fg("mdLink", ICON_BRANCH)} ${theme.fg("mdLink", branch)}` : undefined,
-            renderContext(ctx, theme),
-            ctx.model?.provider === "anthropic" ? renderLimits(limits, theme) : undefined,
-            spend && ctx.model?.provider === spend.provider ? renderSpend(spend, sessionCost(ctx, spend.provider), theme) : undefined,
+            show("model") ? renderModel(ctx, pi.getThinkingLevel(), theme) : undefined,
+            show("dir") ? theme.fg("success", path.basename(ctx.cwd)) : undefined,
+            show("branch") && branch ? theme.fg("mdLink", branch) : undefined,
+            show("context") ? renderContext(ctx, pi, theme) : undefined,
+            show("usage") && provider === "anthropic" ? renderLimits(limits, theme) : undefined,
+            show("usage") && spend && provider === spend.provider ? renderSpend(spend, sessionCost(ctx, spend.provider), theme) : undefined,
             ...inline,
           ].filter((part): part is string => !!part);
           const left = parts.join(theme.fg("dim", SEP));
-          const right = renderCacheHit(ctx, theme);
+          const right = show("cache") ? renderCacheHit(ctx, theme) : undefined;
           if (!right) return [truncateToWidth(left, width), ...below];
           // Keep the right part visible; truncate the left part to make room.
           const rightWidth = visibleWidth(right);
