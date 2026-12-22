@@ -17,6 +17,8 @@ An `allow` rule can carry `input`: it then matches only when every named tool-in
 
 A missing or non-string field never matches, so the earlier rule applies. `input` is matched against the raw tool input, and like any later allow rule it also overrides earlier deny rules, so name the exact tool in `action`. `input` on an `ask` or `deny` rule is a load error.
 
+File path rules (`read`, `edit`, `external_directory`) ignore case, because macOS opens `~/.SSH` as `~/.ssh`. Command rules and tool names are case-sensitive.
+
 Shell path words containing `* ? [ {` are also checked as their glob expansion (runs of two or more `*` are treated as `*`, as in bash 3.2 which has no globstar; at most 200 matches per word; words with a brace range such as `{1..9}` or `{a..z}` are left unexpanded).
 
 ## Enable and test
@@ -27,7 +29,6 @@ Part of the pi-extensions package: see `../../AGENTS.md` for setup and `npm run 
 
 - Editing `~/.pi/agent/settings.json` (e.g. removing the pi-extensions package from `packages`) is not denied unless your rules deny it.
 - The `grep`, `find` and `ls` tools are checked on the path given, not on files inside a directory that holds secrets.
-- Case variants such as `.ENV` are not matched (rules are case-sensitive; APFS is not).
 - Relative paths after `cd` in the same command resolve against the session cwd, not the `cd` target.
 - Interpreter one-liners (`node -e`, `python -c`), `bash -c`, `eval` and shell variables are not read for paths.
 - Wrapper commands (`env X=1 …`, `sudo`, `xargs`, `time`, `command`) hide the real command from rules.

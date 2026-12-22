@@ -4,7 +4,8 @@ import type { Check, Decision, Effect, Rule } from "./types.ts";
 // match/evaluate semantics adapted from OpenCode (MIT): packages/core/src/util/wildcard.ts, permission.ts.
 
 const EFFECTS: readonly string[] = ["allow", "ask", "deny"];
-const HOME_ACTIONS = new Set(["read", "edit", "external_directory"]);
+/** Actions whose resources are file paths. */
+const PATH_ACTIONS = new Set(["read", "edit", "external_directory"]);
 
 /** `*` any run (including `/`), `?` one char, trailing " *" optional. Posix only. */
 export function match(input: string, pattern: string): boolean {
@@ -14,6 +15,11 @@ export function match(input: string, pattern: string): boolean {
     .replace(/\?/g, ".");
   if (escaped.endsWith(" .*")) escaped = escaped.slice(0, -3) + "( .*)?";
   return new RegExp("^" + escaped + "$", "s").test(input);
+}
+
+/** One form for every spelling macOS takes as the same file name. Lower then upper case also folds `ß` to `SS` and `ſ` to `S`, which a regex `i` flag misses. */
+function foldPath(p: string): string {
+  return p.normalize("NFD").toLowerCase().toUpperCase();
 }
 
 /** Expand a leading `~`, `~/`, `$HOME`, `$HOME/`, `${HOME}` or `${HOME}/`. */
@@ -47,7 +53,7 @@ export function parseRules(text: string, home: string): Rule[] {
     if (r.reason !== undefined && typeof r.reason !== "string") {
       throw new Error(`permissions[${i}]: "reason" must be a string`);
     }
-    const resource = HOME_ACTIONS.has(r.action) ? expandHome(r.resource, home) : r.resource;
+    const resource = PATH_ACTIONS.has(r.action) ? expandHome(r.resource, home) : r.resource;
     const rule: Rule = { action: r.action, resource, effect: r.effect as Effect };
     if (r.reason !== undefined) rule.reason = r.reason;
     if (r.input !== undefined) rule.input = parseInput(r.input, r.effect, i);
@@ -89,10 +95,12 @@ export function loadRules(file: string, home: string): Rule[] {
   return parseRules(text, home);
 }
 
-/** Last rule where action, resource and (if set) input all match; none → ask. */
+/** Last rule where action, resource and (if set) input all match; none → ask. Paths match in any case, commands and tool names only as written. */
 export function evaluate(action: string, resource: string, rules: Rule[], input: Record<string, unknown> = {}): Rule {
+  const fold = PATH_ACTIONS.has(action) ? foldPath : (s: string) => s;
+  const target = fold(resource);
   const rule = rules.findLast(
-    (r) => match(action, r.action) && match(resource, r.resource) && (r.input === undefined || inputMatches(r.input, input)),
+    (r) => match(action, r.action) && match(target, fold(r.resource)) && (r.input === undefined || inputMatches(r.input, input)),
   );
   return rule ?? { action, resource: "*", effect: "ask" };
 }

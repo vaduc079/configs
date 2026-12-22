@@ -1,12 +1,10 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
+import { readCandidates } from "../../src/pi-path.ts";
 
 /** Context file names in priority order, as in pi's own discovery (resource-loader.js). */
 const NAMES = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"];
-
-const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 
 /** The realpath of `p`, or undefined when it cannot be resolved. */
 export function realpath(p: string): string | undefined {
@@ -17,14 +15,10 @@ export function realpath(p: string): string | undefined {
   }
 }
 
-/** The realpath of a `read` tool path argument, resolved like pi's read tool (`@`, `~`, `file://`). Undefined if it does not exist. */
+/** The realpath of the file pi's read tool opened for a path argument: the first spelling it tries that exists. */
 export function resolveReadPath(input: string, cwd: string, home: string = os.homedir()): string | undefined {
-  let p = input.replace(UNICODE_SPACES, " ");
-  if (p.startsWith("@")) p = p.slice(1);
-  if (p === "~") p = home;
-  else if (p.startsWith("~/")) p = path.join(home, p.slice(2));
-  else if (p.startsWith("file://")) p = fileURLToPath(p);
-  return realpath(path.resolve(cwd, p));
+  const opened = readCandidates(input, cwd, home).find((p) => fs.lstatSync(p, { throwIfNoEntry: false }));
+  return opened === undefined ? undefined : realpath(opened);
 }
 
 /** True when `target` is strictly inside `root`. Both must be absolute. */

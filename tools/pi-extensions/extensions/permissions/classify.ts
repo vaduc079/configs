@@ -1,6 +1,6 @@
 import { globSync, statSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { readCandidates } from "../../src/pi-path.ts";
 import { expandHome } from "./rules.ts";
 import type { Check, Location, ShellParse } from "./types.ts";
 
@@ -45,14 +45,6 @@ function externalCheck(abs: string): Check {
   return { action: "external_directory", resources: [`${dir}/*`] };
 }
 
-/** A file-tool path as pi reads it: Unicode spaces, one leading "@", "~", then a file:// URL. Shell words are not normalised this way. Also expands `$HOME/`, which pi does not; that can only over-deny. */
-function toolPath(p: string, loc: Location): string {
-  let s = p.replace(/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/g, " ");
-  if (s.startsWith("@")) s = s.slice(1);
-  s = expandHome(s, loc.home);
-  return s.startsWith("file://") ? fileURLToPath(s) : s;
-}
-
 const GLOB = /[*?[{]/;
 const MAX_GLOB_MATCHES = 200;
 
@@ -76,11 +68,24 @@ function expandWord(w: string, loc: Location): string[] {
   return out;
 }
 
-function pathChecks(action: string, p: string, loc: Location): Check[] {
-  const abs = path.resolve(loc.cwd, toolPath(p, loc));
-  const checks: Check[] = [];
-  if (isOutside(abs, loc)) checks.push(externalCheck(abs));
-  checks.push({ action, resources: forms(abs, loc) });
+/** `p`, and for a leading `$HOME` also the home path: the model may mean home, while pi opens a folder named `$HOME`. */
+function homeSpellings(p: string): string[] {
+  return [p, p.replace(/^\$(?:HOME|\{HOME\})(?=\/|$)/, "~")];
+}
+
+/** Every path pi's read, edit, grep, find and ls may open for `p`. */
+function lookupPaths(p: string, loc: Location): string[] {
+  return [...new Set(homeSpellings(p).flatMap((s) => readCandidates(s, loc.cwd, loc.home)))];
+}
+
+/** The paths `write` may create: it takes `p` as written and tries no other spelling. */
+function writePaths(p: string, loc: Location): string[] {
+  return [...new Set(homeSpellings(p).map((s) => readCandidates(s, loc.cwd, loc.home)[0]))];
+}
+
+function pathChecks(action: string, paths: string[], loc: Location): Check[] {
+  const checks = paths.filter((abs) => isOutside(abs, loc)).map(externalCheck);
+  checks.push({ action, resources: paths.flatMap((abs) => forms(abs, loc)) });
   return checks;
 }
 
@@ -95,10 +100,11 @@ export function classify(
     case "grep":
     case "find":
     case "ls":
-      return pathChecks("read", field(input, "path"), loc);
+      return pathChecks("read", lookupPaths(field(input, "path"), loc), loc);
     case "write":
+      return pathChecks("edit", writePaths(field(input, "path"), loc), loc);
     case "edit":
-      return pathChecks("edit", field(input, "path"), loc);
+      return pathChecks("edit", lookupPaths(field(input, "path"), loc), loc);
     case "bash": {
       const parsed = parseShell(field(input, "command"));
       const checks: Check[] = [];

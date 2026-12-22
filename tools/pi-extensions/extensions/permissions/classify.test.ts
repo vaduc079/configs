@@ -204,21 +204,48 @@ describe("pi path normalisation for file tools", () => {
     { action: "edit", resource: "/home/x/configs/tools/pi-permissions/*", effect: "deny" },
   ];
   const effect = (tool: string, p: string) => decide(classify(tool, { path: p }, loc, noShell), denyRules).effect;
-  it("a leading @ is stripped", () => {
-    assert.equal(effect("read", "@.env"), "deny");
-    assert.equal(effect("read", "@~/.ssh/id_rsa"), "deny");
-    assert.equal(effect("edit", "@~/configs/tools/pi-permissions/index.ts"), "deny");
+  it("a leading @ is part of the name", () => {
+    assert.deepEqual(classify("read", { path: "@types/g.d.ts" }, loc, noShell), [
+      { action: "read", resources: ["@types/g.d.ts", "/home/x/proj/@types/g.d.ts"] },
+    ]);
+    assert.equal(effect("read", "@.env"), "allow");
+    assert.equal(effect("read", "@scope/.env"), "deny");
   });
-  it("only one leading @ is stripped", () => {
-    assert.equal(effect("read", "@@.env"), "allow");
+  it("a path that climbs out of an @ folder is checked where it lands", () => {
+    assert.equal(effect("read", "@/../../.ssh/id_rsa"), "deny");
+    assert.equal(effect("edit", "@/../../configs/tools/pi-permissions/index.ts"), "deny");
   });
   it("a file:// URL becomes a path", () => {
     assert.equal(effect("read", "file:///home/x/.pgpass"), "deny");
   });
-  it("Unicode spaces become spaces", () => {
-    assert.deepEqual(classify("read", { path: "a b" }, loc, noShell), [
-      { action: "read", resources: ["a b", "/home/x/proj/a b"] },
+  it("a path with Unicode spaces is checked as written and with plain spaces", () => {
+    assert.deepEqual(classify("read", { path: "a\u00a0b" }, loc, noShell), [
+      { action: "read", resources: ["a\u00a0b", "/home/x/proj/a\u00a0b", "a b", "/home/x/proj/a b"] },
     ]);
+    assert.deepEqual(classify("read", { path: "file:///home/x/proj/a%C2%A0b" }, loc, noShell), [
+      { action: "read", resources: ["a\u00a0b", "/home/x/proj/a\u00a0b", "a b", "/home/x/proj/a b"] },
+    ]);
+  });
+  it("every spelling pi may open is checked; write opens only the one as written", () => {
+    const curly: Rule[] = [
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "read", resource: "/home/x/proj/O\u2019Neil/*", effect: "deny" },
+      { action: "edit", resource: "/home/x/proj/O\u2019Neil/*", effect: "deny" },
+    ];
+    const curlyEffect = (tool: string) => decide(classify(tool, { path: "O'Neil/note" }, loc, noShell), curly).effect;
+    for (const tool of ["read", "ls", "grep", "find", "edit"]) assert.equal(curlyEffect(tool), "deny", tool);
+    assert.equal(curlyEffect("write"), "allow");
+  });
+  it("the home folder's own spelling is not varied", () => {
+    const home = "/home/x\u00a0y";
+    assert.deepEqual(classify("read", { path: "~/a" }, { cwd: home, root: home, home }, noShell), [
+      { action: "read", resources: ["a", `${home}/a`] },
+    ]);
+  });
+  it("$HOME is checked both as home and as the literal folder pi opens", () => {
+    assert.equal(effect("read", "$HOME/.pgpass"), "deny");
+    assert.equal(effect("read", "$HOME/../../.ssh/id_rsa"), "deny");
+    assert.equal(effect("write", "${HOME}/../../configs/tools/pi-permissions/index.ts"), "deny");
   });
   it("shell path words keep a literal @", () => {
     const d = decide(classify("bash", { command: "cat @.env" }, loc, parseShell), denyRules);

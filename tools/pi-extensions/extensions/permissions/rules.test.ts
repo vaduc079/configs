@@ -216,3 +216,27 @@ describe("match: posix only, file-name anchored env rules", () => {
     }
   });
 });
+
+describe("case", () => {
+  const rules: Rule[] = [
+    { action: "*", resource: "*", effect: "allow" },
+    { action: "read", resource: "/home/x/.ssh/*", effect: "deny" },
+    { action: "edit", resource: "*/.env.*", effect: "deny" },
+    { action: "edit", resource: "*/.env.example", effect: "allow" },
+    { action: "external_directory", resource: "/Volumes/Caf\u00e9/*", effect: "deny" },
+    { action: "shell", resource: "git branch -D *", effect: "deny" },
+  ];
+  const effect = (action: string, resource: string) => evaluate(action, resource, rules).effect;
+  it("path rules match every spelling macOS opens as the same file", () => {
+    for (const dir of [".ssh", ".SSH", ".Ssh", ".\u017fsh", ".\u00dfh"]) assert.equal(effect("read", `/home/x/${dir}/id`), "deny", dir);
+    assert.equal(effect("external_directory", "/volumes/cafe\u0301/*"), "deny");
+  });
+  it("a later allow still wins in any case", () => {
+    assert.equal(effect("edit", "/p/.ENV.local"), "deny");
+    assert.equal(effect("edit", "/p/.ENV.Example"), "allow");
+  });
+  it("command rules stay case-sensitive", () => {
+    assert.equal(effect("shell", "git branch -D x"), "deny");
+    assert.equal(effect("shell", "git branch -d x"), "allow");
+  });
+});

@@ -52,6 +52,13 @@ interface EditorState {
   cursorCol: number;
 }
 
+/** pi's private `removedTrigger`: the `@` it took out of an accepted completion, and where the `inserted` path starts. */
+interface RemovedTrigger {
+  line: number;
+  col: number;
+  inserted: string;
+}
+
 const MOTIONS = new Set<string>(["h", "j", "k", "l", "w", "b", "e", "0", "$", "G"]);
 const OPERATORS = new Set<string>(["d", "c", "y"]);
 const FIND_KEYS = new Set<string>(["f", "t", "F", "T"]);
@@ -83,10 +90,8 @@ function printableKey(data: string): string | undefined {
 
 /** pi's private `moveCursor(deltaLine, deltaCol)`: moves by wrapped display row and keeps its own sticky column. */
 type MoveCursor = (deltaLine: number, deltaCol: number) => void;
-/** pi's private `layoutText(width)`: the wrapped rows `render` draws, before it splices in the cursor. */
-type LayoutText = (width: number) => LayoutRow[];
-/** pi's private `buildVisualLineMap(width)`: which logical line and columns each `layoutText` row shows. */
-type BuildVisualLineMap = (width: number) => RowSpan[];
+/** pi's private `layoutRows`: the rows from `start` to `end` that `render` draws, before it splices in the cursor. */
+type LayoutRows = (layout: { rows: RowSpan[] }, start: number, end: number, cursorRow: number) => LayoutRow[];
 type InsertCharacter = (char: string, skipUndoCoalescing?: boolean) => void;
 
 function readMethod<T>(editor: object, name: string): T | undefined {
@@ -130,6 +135,7 @@ async function readClipboard(fallback: string): Promise<string> {
 class VimEditor extends CustomEditor {
   private readonly units = readSegment(this);
   private readonly piMoveCursor = readMethod<MoveCursor>(this, "moveCursor");
+  private readonly piCancelAutocomplete = readMethod<() => void>(this, "cancelAutocomplete");
   readonly supported: boolean;
   private mode: Mode = "insert";
   private anchor: Pos = { line: 0, col: 0 };
@@ -168,20 +174,19 @@ class VimEditor extends CustomEditor {
         if (!focused) queueMicrotask(() => this.hasFocus || this.releaseCursor());
       },
     });
-    const baseLayout = readMethod<LayoutText>(this, "layoutText");
-    const visualLineMap = readMethod<BuildVisualLineMap>(this, "buildVisualLineMap");
+    const baseLayoutRows = readMethod<LayoutRows>(this, "layoutRows");
     const baseInsert = readMethod<InsertCharacter>(this, "insertCharacter");
     const baseBackspace = readMethod<() => void>(this, "handleBackspace");
     const moveCursor = this.piMoveCursor;
     const { terminal } = this.tui;
     const { start, stop } = terminal as Partial<Terminal>;
     const supported =
-      baseLayout !== undefined &&
-      visualLineMap !== undefined &&
+      baseLayoutRows !== undefined &&
       baseInsert !== undefined &&
       baseBackspace !== undefined &&
       readEditorState(this) !== undefined &&
       moveCursor !== undefined &&
+      this.piCancelAutocomplete !== undefined &&
       this.units !== undefined &&
       readPastes(this) !== undefined &&
       typeof Reflect.get(this, "pasteCounter") === "number" &&
@@ -206,11 +211,12 @@ class VimEditor extends CustomEditor {
       if (terminal.start === ownStart) terminal.start = start;
       if (terminal.stop === ownStop) terminal.stop = stop;
     };
-    Reflect.set(this, "layoutText", (width: number) => {
-      const rows = baseLayout(width);
+    const layoutRows: LayoutRows = (layout, start, end, cursorRow) => {
+      const rows = baseLayoutRows(layout, start, end, cursorRow);
       if (!this.isVisual()) return rows;
-      return highlightRows(rows, visualLineMap(width), this.getLines(), this.selection(), selectionStyle, this.units);
-    });
+      return highlightRows(rows, layout.rows.slice(start, end), this.getLines(), this.selection(), selectionStyle, this.units);
+    };
+    Reflect.set(this, "layoutRows", layoutRows);
     // Auto-closing pairs hook pi's typed-key and Backspace methods, so jumps, menus, paste, Ctrl+W/U and undo never
     // pair. Stepping over a closer is pi's Right, which keeps undo, history browsing and graphemes as they are.
     Reflect.set(this, "insertCharacter", (char: string, skipUndoCoalescing?: boolean) => {
@@ -486,6 +492,7 @@ class VimEditor extends CustomEditor {
       state.cursorLine = vertical.raw.line;
       state.cursorCol = vertical.raw.col;
     }
+    this.piCancelAutocomplete?.();
     // Unlike pi's arrow keys, moveCursor never recalls prompt history at the first or last row.
     this.piMoveCursor?.(delta, 0);
     const raw = this.getCursor();
@@ -551,12 +558,20 @@ class VimEditor extends CustomEditor {
     }
     const after = deleteRange(before.lines, range, operator === "c", this.units);
     const saved = this.saved(before);
-    if (operator !== "c") {
+    const trigger = Reflect.get(this, "removedTrigger") as RemovedTrigger | undefined;
+    const isAfterPath =
+      trigger !== undefined &&
+      !range.linewise &&
+      range.start.line === trigger.line &&
+      range.start.col >= trigger.col + trigger.inserted.length;
+    if (operator === "c") {
+      this.write(after);
+      this.startInsert(saved);
+    } else {
       this.change(saved, after);
-      return;
     }
-    this.write(after);
-    this.startInsert(saved);
+    // Deleting a typo after an accepted path leaves the path in place, so completion can continue in it.
+    if (isAfterPath) Reflect.set(this, "removedTrigger", trigger);
   }
 
   private putClipboard(before: boolean): void {
@@ -632,6 +647,8 @@ class VimEditor extends CustomEditor {
   private write({ lines, cursor }: Snapshot): void {
     const state = this.editorState();
     state.lines = [...lines];
+    // The `@` belongs to the old text. pi only compares text, so an equal path moved into its place would inherit it.
+    Reflect.set(this, "removedTrigger", undefined);
     this.setCursor(cursor);
     this.onChange?.(this.getText());
   }
@@ -649,8 +666,11 @@ class VimEditor extends CustomEditor {
     state.cursorLine = cursor.line;
     state.cursorCol = cursor.col;
     this.vertical = undefined;
-    // A jump resets the column `j`/`k` aim for, as in vim.
+    // An open or pending menu was made for the old cursor; Enter would insert its item here.
+    this.piCancelAutocomplete?.();
+    // A jump resets the column `j`/`k` aim for, as in vim. pi keeps it in the second field after landing on a wide character.
     Reflect.set(this, "preferredVisualCol", null);
+    Reflect.set(this, "snappedFromCursorCol", null);
     this.tui.requestRender();
   }
 

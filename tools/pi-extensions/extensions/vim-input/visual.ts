@@ -29,14 +29,14 @@ export function visualRange(lines: string[], selection: Selection, segment?: Seg
   return { start: first, end, linewise: false };
 }
 
-/** A row of pi's editor layout (`layoutText`): one wrapped display row, with the cursor as a string index. */
+/** A row of pi's editor layout (`layoutRows`): one wrapped display row, with the cursor as a string index. */
 export interface LayoutRow {
   text: string;
   hasCursor: boolean;
   cursorPos?: number;
 }
 
-/** Where a layout row comes from (pi's `buildVisualLineMap`): `length` characters of `logicalLine` from `startCol`. */
+/** Where a layout row comes from (a row of pi's `getVisualLayout`): `length` characters of `logicalLine` from `startCol`. */
 export interface RowSpan {
   logicalLine: number;
   startCol: number;

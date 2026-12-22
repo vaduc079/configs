@@ -92,26 +92,27 @@ describe("resolveReadPath", () => {
     const root = project({ "sub/x.txt": "x" });
     assert.equal(resolveReadPath(path.join(root, "sub/x.txt"), "/"), path.join(root, "sub/x.txt"));
   });
-  test("@ prefix is stripped", () => {
-    const root = project({ "sub/x.txt": "x" });
-    assert.equal(resolveReadPath("@sub/x.txt", root), path.join(root, "sub/x.txt"));
+  test("a leading @ is part of the name", () => {
+    const root = project({ "@types/x.txt": "x", "sub/x.txt": "x" });
+    assert.equal(resolveReadPath("@types/x.txt", root), path.join(root, "@types/x.txt"));
+    assert.equal(resolveReadPath("@sub/x.txt", root), undefined);
   });
   test("~ and ~/ expand to the home dir", () => {
     const home = project({ "docs/x.txt": "x" });
     assert.equal(resolveReadPath("~/docs/x.txt", "/", home), path.join(home, "docs/x.txt"));
     assert.equal(resolveReadPath("~", "/", home), home);
   });
-  test("@~/ works too", () => {
-    const home = project({ "docs/x.txt": "x" });
-    assert.equal(resolveReadPath("@~/docs/x.txt", "/", home), path.join(home, "docs/x.txt"));
-  });
   test("file:// URLs", () => {
     const root = project({ "sub/x.txt": "x" });
     assert.equal(resolveReadPath(`file://${path.join(root, "sub/x.txt")}`, "/"), path.join(root, "sub/x.txt"));
   });
-  test("unicode spaces become plain spaces", () => {
+  test("unicode spaces fall back to plain spaces", () => {
     const root = project({ "my dir/x.txt": "x" });
     assert.equal(resolveReadPath("my\u00A0dir/x.txt", root), path.join(root, "my dir/x.txt"));
+  });
+  test("a name that holds a unicode space wins over the plain spelling", () => {
+    const root = project({ "my\u00A0dir/x.txt": "x", "my dir/x.txt": "x" });
+    assert.equal(resolveReadPath("my\u00A0dir/x.txt", root), path.join(root, "my\u00A0dir/x.txt"));
   });
   test("a missing file is undefined", () => {
     const root = project({});
